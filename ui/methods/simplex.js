@@ -1,144 +1,233 @@
 globalThis.labSimplex = (() => {
   const { zero, one } = labMath;
   const { parseProblem } = labProblem;
-  const { tableauProof, linearResponse, canonicalForm, tableauSnapshot } = labReports;
-  const limit = 300;
+  const { linearResponse, tableauProof, canonicalForm, tableauSnapshot } = labReports;
+
+  const MAX_STEPS = 300;
+  const FLIPPED_SIGN = { '<=': '>=', '>=': '<=', '=': '=' };
 
   function run(data) {
     const problem = parseProblem(data);
-    const result = solveFromInitialTableau(problem);
-    const afterTables = [];
+    const result = solveSimplex(problem);
+
+    let afterTables = [];
     if (result.status === 'optimal') {
-      const { table } = result;
-      const estimates = table.estimates();
-      const freeEstimates = table.nonbasic.map(column => estimates[column]);
-      afterTables.push(...tableauProof(table.right, freeEstimates));
+      const lastEstimates = result.table.calculateEstimates();
+      const nonbasicEstimates = [];
+      for (let i = 0; i < result.table.nonbasic.length; i += 1) {
+        const col = result.table.nonbasic[i];
+        nonbasicEstimates.push(lastEstimates[col]);
+      }
+      afterTables = tableauProof(result.table.right, nonbasicEstimates);
     }
+
     return linearResponse(problem, result, { afterTables });
   }
 
-  function solveFromInitialTableau(problem) {
-    const table = createTableau(problem);
+  function solveSimplex(problem) {
+    const table = buildInitialTableau(problem);
     if (!table) {
-      throw new Error('Не удалось построить начальный базис из имеющихся столбцов.');
+      throw new Error(
+        'Не удалось построить начальный базис для прямого симплекса. ' +
+        'Используйте метод искусственного базиса.',
+      );
     }
 
-    const status = primalSimplex(table);
-    return linearResult(problem, table, status, ['Прямой симплекс']);
+    const status = runPrimalSimplex(table);
+    return buildResult(problem, table, status, ['Прямой симплекс']);
   }
 
-  function primalSimplex(table) {
-    let title = 'Начальная таблица';
-    if (table.right.some(value => value.sign < 0)) {
+  // основной цикл прямого симплекс метода
+  function runPrimalSimplex(table, title = 'Начальная таблица') {
+    if (hasNegativeRightPart(table)) {
       throw new Error('Для прямого симплекса нужен допустимый начальный план.');
     }
 
-    const visited = new Set();
-    let useBland = false;
+    const visitedBases = new Set();
+    let useBlandRule = false;
 
-    for (let iteration = 0; iteration <= limit; iteration += 1) {
-      const estimates = table.estimates();
-      const enteringOptions = table.nonbasic.filter(column =>
-        estimates[column].sign < 0,
-      );
+    for (let step = 0; step <= MAX_STEPS; step += 1) {
+      const estimates = table.calculateEstimates();
 
-      if (!enteringOptions.length) {
+      // проверка на оптимальность если нет отрицательных оценок план оптимален
+      const negativeColumns = findNegativeEstimateColumns(table, estimates);
+      if (negativeColumns.length === 0) {
         table.record(title, 'Все Δ ≥ 0 и δ ≥ 0: решение найдено.');
         return 'optimal';
       }
-      if (iteration === limit) break;
 
-      const key = table.basic.slice().sort((first, second) => first - second).join(',');
-      if (!useBland && visited.has(key)) {
-        useBland = true;
+      if (step === MAX_STEPS) {
+        break;
+      }
+
+      // защита от зацикливания если базис повторился включаем правило бланда
+      const basisKey = getBasisKey(table.basic);
+      if (!useBlandRule && visitedBases.has(basisKey)) {
+        useBlandRule = true;
         table.note('Переход к правилу Бланда', 'Базис повторился. Дальше выбираем по индексам.');
       }
-      visited.add(key);
+      visitedBases.add(basisKey);
 
-      enteringOptions.sort((first, second) => {
-        const byEstimate = useBland ? 0 : estimates[first].compare(estimates[second]);
-        return byEstimate || first - second;
-      });
+      // выбор ведущего столбца
+      const pivotCol = choosePivotColumn(negativeColumns, estimates, useBlandRule);
+      const pivotColName = table.variableNames[pivotCol];
 
-      const entering = enteringOptions[0];
-      const enteringName = table.variableNames[entering];
-      const ratios = table.matrix.map((row, index) => {
-        const coefficient = row[entering];
-        return coefficient.sign > 0 ? table.right[index].over(coefficient) : null;
-      });
-      const leavingOptions = [];
+      // расчет симплексных отношений и выбор ведущей строки
+      const ratios = calculateColumnRatios(table, pivotCol);
+      const pivotRow = choosePivotRow(table, ratios);
 
-      for (const [row, ratio] of ratios.entries()) {
-        if (ratio !== null) {
-          leavingOptions.push(row);
-        }
-      }
-
-      if (!leavingOptions.length) {
-        const explanation =
-          `В столбце ${enteringName} нет положительных элементов: целевая функция не ограничена.`;
-        table.record(title, explanation, { columnRatios: ratios });
+      // если в ведущем столбце нет положительных элементов функция не ограничена
+      if (pivotRow === -1) {
+        const text = `В столбце ${pivotColName} нет положительных элементов: целевая функция не ограничена.`;
+        table.record(title, text, { columnRatios: ratios });
         return 'unbounded';
       }
 
-      leavingOptions.sort((first, second) => {
-        const byRatio = ratios[first].compare(ratios[second]);
-        return byRatio || table.basic[first] - table.basic[second];
-      });
-
-      const leaving = leavingOptions[0];
-      const leavingName = table.variableNames[table.basic[leaving]];
-      const pivot = table.matrix[leaving][entering];
-      const reason = useBland ? 'правило Бланда' : `наименьшая Δ = ${estimates[entering]}`;
+      const pivotRowName = table.variableNames[table.basic[pivotRow]];
+      const pivotElement = table.matrix[pivotRow][pivotCol];
+      const reason = useBlandRule ? 'правило Бланда' : `наименьшая Δ = ${estimates[pivotCol]}`;
       const explanation =
-        `Ведущий столбец ${enteringName} (${reason}). ` +
-        `Ведущая строка ${leavingName} (min δ/a = ${ratios[leaving]}). ` +
-        `Ведущий элемент ${pivot}.`;
+        `Ведущий столбец ${pivotColName} (${reason}). ` +
+        `Ведущая строка ${pivotRowName} (min δ/a = ${ratios[pivotRow]}). ` +
+        `Ведущий элемент ${pivotElement}.`;
 
       table.record(title, explanation, {
         columnRatios: ratios,
-        pivot: [leaving, entering],
+        pivot: [pivotRow, pivotCol],
       });
-      table.exchange(leaving, entering);
-      title = `Пересчёт: ${enteringName} ↔ ${leavingName}`;
+
+      // пересчет таблицы и смена базиса
+      table.recalculateTableau(pivotRow, pivotCol);
+      title = `Пересчёт: ${pivotColName} ↔ ${pivotRowName}`;
     }
 
     table.record(title, 'Достигнут предел пересчётов.');
     return 'limit';
   }
 
-  const flipped = { '<=': '>=', '>=': '<=', '=': '=' };
+  function hasNegativeRightPart(table) {
+    for (let row = 0; row < table.right.length; row += 1) {
+      if (table.right[row].sign < 0) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-  class Tableau {
-    constructor({
-      matrix, right, prices, variableNames, basic,
-    }) {
+  function findNegativeEstimateColumns(table, estimates) {
+    const result = [];
+    for (let i = 0; i < table.nonbasic.length; i += 1) {
+      const col = table.nonbasic[i];
+      if (estimates[col].sign < 0) {
+        result.push(col);
+      }
+    }
+    return result;
+  }
+
+  function choosePivotColumn(candidates, estimates, useBlandRule) {
+    let bestCol = candidates[0];
+    for (let i = 1; i < candidates.length; i += 1) {
+      const col = candidates[i];
+      if (useBlandRule) {
+        if (col < bestCol) {
+          bestCol = col;
+        }
+      } else {
+        const cmp = estimates[col].compare(estimates[bestCol]);
+        if (cmp < 0 || (cmp === 0 && col < bestCol)) {
+          bestCol = col;
+        }
+      }
+    }
+    return bestCol;
+  }
+
+  function calculateColumnRatios(table, pivotCol) {
+    const ratios = [];
+    for (let row = 0; row < table.matrix.length; row += 1) {
+      const elem = table.matrix[row][pivotCol];
+      if (elem.sign > 0) {
+        ratios.push(table.right[row].over(elem));
+      } else {
+        ratios.push(null);
+      }
+    }
+    return ratios;
+  }
+
+  function choosePivotRow(table, ratios) {
+    let bestRow = -1;
+    for (let row = 0; row < ratios.length; row += 1) {
+      if (ratios[row] === null) {
+        continue;
+      }
+      if (bestRow === -1) {
+        bestRow = row;
+        continue;
+      }
+      const cmp = ratios[row].compare(ratios[bestRow]);
+      if (cmp < 0 || (cmp === 0 && table.basic[row] < table.basic[bestRow])) {
+        bestRow = row;
+      }
+    }
+    return bestRow;
+  }
+
+  function getBasisKey(basic) {
+    const copy = basic.slice();
+    copy.sort((a, b) => a - b);
+    return copy.join(',');
+  }
+
+  class SimplexTableau {
+    constructor(matrix, right, prices, variableNames, basic, constant) {
       this.matrix = matrix;
       this.right = right;
       this.prices = prices;
       this.variableNames = variableNames;
       this.basic = basic;
-      this.nonbasic = indices(prices.length).filter(column => !basic.includes(column));
+      this.constant = constant;
+      this.nonbasic = [];
+
+      for (let col = 0; col < prices.length; col += 1) {
+        if (!basic.includes(col)) {
+          this.nonbasic.push(col);
+        }
+      }
 
       this.steps = [];
       this.canonical = canonicalForm(this);
     }
 
-    basicPrices() {
-      return this.basic.map(column => this.prices[column]);
+    getBasicPrices() {
+      const result = [];
+      for (let row = 0; row < this.basic.length; row += 1) {
+        result.push(this.prices[this.basic[row]]);
+      }
+      return result;
     }
 
-    estimates() {
-      const basicPrices = this.basicPrices();
-      return this.prices.map((price, column) => {
-        const coefficients = this.matrix.map(row => row[column]);
-        const impliedPrice = dot(basicPrices, coefficients);
-        return impliedPrice.minus(price);
-      });
+    // расчет оценок дельта j как скалярное произведение cB на столбец минус cj
+    calculateEstimates() {
+      const basicPrices = this.getBasicPrices();
+      const estimates = [];
+
+      for (let col = 0; col < this.prices.length; col += 1) {
+        let sum = zero;
+        for (let row = 0; row < this.matrix.length; row += 1) {
+          sum = sum.plus(basicPrices[row].times(this.matrix[row][col]));
+        }
+        estimates.push(sum.minus(this.prices[col]));
+      }
+
+      return estimates;
     }
 
-    objective() {
-      return dot(this.basicPrices(), this.right);
+    // текущее значение целевой функции
+    calculateObjective() {
+      const basicPrices = this.getBasicPrices();
+      return dotProduct(basicPrices, this.right).plus(this.constant);
     }
 
     note(title, explanation) {
@@ -146,134 +235,200 @@ globalThis.labSimplex = (() => {
     }
 
     record(title, explanation, options = {}) {
-      const estimates = this.estimates();
-      const value = this.objective();
+      const estimates = this.calculateEstimates();
+      const value = this.calculateObjective();
       this.steps.push(tableauSnapshot(this, title, explanation, estimates, value, options));
     }
 
-    exchange(leavingRow, enteringColumn) {
-      const pivot = this.matrix[leavingRow][enteringColumn];
+    // пересчет симплекс таблицы методом гаусса жордана
+    recalculateTableau(pivotRow, pivotCol) {
+      const pivot = this.matrix[pivotRow][pivotCol];
       if (!pivot.sign) {
         throw new Error('Нулевой разрешающий элемент.');
       }
 
-      const pivotRow = this.matrix[leavingRow].map(value => value.over(pivot));
-      const pivotRight = this.right[leavingRow].over(pivot);
+      const colCount = this.matrix[pivotRow].length;
 
-      for (const [rowIndex, row] of this.matrix.entries()) {
-        const scale = row[enteringColumn];
-        if (rowIndex === leavingRow || !scale.sign) {
+      // делим ведущую строку на ведущий элемент
+      const newPivotRow = [];
+      for (let col = 0; col < colCount; col += 1) {
+        newPivotRow.push(this.matrix[pivotRow][col].over(pivot));
+      }
+      const newPivotRight = this.right[pivotRow].over(pivot);
+
+      // пересчитываем остальные строки обнуляя ведущий столбец
+      for (let row = 0; row < this.matrix.length; row += 1) {
+        if (row === pivotRow) {
+          continue;
+        }
+        const factor = this.matrix[row][pivotCol];
+        if (!factor.sign) {
           continue;
         }
 
-        this.matrix[rowIndex] = row.map((value, column) =>
-          value.minus(scale.times(pivotRow[column])),
-        );
-        this.right[rowIndex] = this.right[rowIndex].minus(scale.times(pivotRight));
+        const updatedRow = [];
+        for (let col = 0; col < colCount; col += 1) {
+          const val = this.matrix[row][col].minus(factor.times(newPivotRow[col]));
+          updatedRow.push(val);
+        }
+        this.matrix[row] = updatedRow;
+        this.right[row] = this.right[row].minus(factor.times(newPivotRight));
       }
 
-      this.matrix[leavingRow] = pivotRow;
-      this.right[leavingRow] = pivotRight;
+      this.matrix[pivotRow] = newPivotRow;
+      this.right[pivotRow] = newPivotRight;
 
-      const freePosition = this.nonbasic.indexOf(enteringColumn);
-      this.nonbasic[freePosition] = this.basic[leavingRow];
-      this.basic[leavingRow] = enteringColumn;
+      // меняем местами базисную и свободную переменные
+      const freePos = this.nonbasic.indexOf(pivotCol);
+      this.nonbasic[freePos] = this.basic[pivotRow];
+      this.basic[pivotRow] = pivotCol;
     }
 
-    point() {
-      const point = this.prices.map(() => zero);
-      for (const [row, column] of this.basic.entries()) {
-        point[column] = this.right[row];
+    extractPoint() {
+      const point = [];
+      for (let col = 0; col < this.prices.length; col += 1) {
+        point.push(zero);
+      }
+      for (let row = 0; row < this.basic.length; row += 1) {
+        point[this.basic[row]] = this.right[row];
       }
       return point;
     }
   }
 
-  function createTableau(problem) {
-    const { objective, constraints, bounds, relations, sense } = problem;
-    const rowCount = bounds.length;
-    const originalWidth = objective.length;
-    const variableNames = objective.map((_, column) => `x${column + 1}`);
-    const prices = objective.map(value => sense === 'max' ? value : value.negate());
-    const basic = bounds.map(() => -1);
+  // приведение задачи к каноническому виду и построение начальной таблицы
+  function buildInitialTableau(problem) {
+    const rowCount = problem.bounds.length;
+    const originalVarCount = problem.objective.length;
 
-    const rowSigns = relations.map((relation, rowIndex) => {
-      if (relation === '>=') return one.negate();
-      if (relation !== '=') return one;
+    const variableNames = [];
+    const prices = [];
+    for (let col = 0; col < originalVarCount; col += 1) {
+      variableNames.push(`x${col + 1}`);
+      if (problem.sense === 'max') {
+        prices.push(problem.objective[col]);
+      } else {
+        prices.push(problem.objective[col].negate());
+      }
+    }
 
-      for (let column = 0; column < originalWidth; column += 1) {
-        const entry = constraints[rowIndex][column];
-        const isBasicColumn = entry.sign && constraints.every((row, index) =>
-          index === rowIndex || !row[column].sign,
-        );
-        if (isBasicColumn) {
-          return entry.sign > 0 ? one : one.negate();
+    const basic = [];
+    const rowSigns = [];
+    for (let row = 0; row < rowCount; row += 1) {
+      basic.push(-1);
+      rowSigns.push(chooseRowSign(problem, row, originalVarCount));
+    }
+
+    const matrix = [];
+    const right = [];
+    for (let row = 0; row < rowCount; row += 1) {
+      const scaledRow = [];
+      for (let col = 0; col < originalVarCount; col += 1) {
+        scaledRow.push(problem.constraints[row][col].times(rowSigns[row]));
+      }
+      matrix.push(scaledRow);
+      right.push(problem.bounds[row].times(rowSigns[row]));
+    }
+
+    // добавляем балансовые переменные для неравенств
+    for (let row = 0; row < rowCount; row += 1) {
+      let sign = problem.relations[row];
+      if (rowSigns[row].sign < 0) {
+        sign = FLIPPED_SIGN[sign];
+      }
+      if (sign === '=') {
+        continue;
+      }
+
+      const newCol = variableNames.length;
+      variableNames.push(`x${newCol + 1}`);
+      prices.push(zero);
+      const coeff = sign === '<=' ? one : one.negate();
+
+      for (let r = 0; r < rowCount; r += 1) {
+        matrix[r].push(r === row ? coeff : zero);
+      }
+      if (sign === '<=') {
+        basic[row] = newCol;
+      }
+    }
+
+    // ищем готовые единичные столбцы для оставшихся строк
+    for (let row = 0; row < rowCount; row += 1) {
+      if (basic[row] !== -1) {
+        continue;
+      }
+
+      for (let col = 0; col < originalVarCount; col += 1) {
+        const elem = matrix[row][col];
+        if (elem.sign > 0 && isUnitColumn(matrix, row, col)) {
+          for (let c = 0; c < matrix[row].length; c += 1) {
+            matrix[row][c] = matrix[row][c].over(elem);
+          }
+          right[row] = right[row].over(elem);
+          basic[row] = col;
+          break;
         }
       }
-      return one;
-    });
-    const matrix = constraints.map((row, index) => row.map(value => value.times(rowSigns[index])));
-    const right = bounds.map((value, index) => value.times(rowSigns[index]));
 
-    function appendColumn(name, rowIndex, entry) {
-      const column = variableNames.length;
-      variableNames.push(name);
-      prices.push(zero);
-      matrix.forEach((row, index) => row.push(index === rowIndex ? entry : zero));
-      return column;
-    }
-
-    for (const [rowIndex, relation] of relations.entries()) {
-      const sign = rowSigns[rowIndex].sign < 0 ? flipped[relation] : relation;
-      if (sign === '=') continue;
-
-      const name = `x${variableNames.length + 1}`;
-      const coefficient = sign === '<=' ? one : one.negate();
-      const column = appendColumn(name, rowIndex, coefficient);
-      if (sign === '<=') basic[rowIndex] = column;
-    }
-
-    for (let row = 0; row < rowCount; row += 1) {
-      if (basic[row] !== -1) continue;
-
-      for (let column = 0; column < originalWidth; column += 1) {
-        const pivot = matrix[row][column];
-        const isBasicColumn = pivot.sign > 0 && matrix.every((line, index) =>
-          index === row || !line[column].sign,
-        );
-        if (!isBasicColumn) continue;
-
-        matrix[row] = matrix[row].map(value => value.over(pivot));
-        right[row] = right[row].over(pivot);
-        basic[row] = column;
-        break;
+      if (basic[row] === -1) {
+        return null;
       }
-
-      if (basic[row] === -1) return null;
     }
 
-    return new Tableau({ matrix, right, prices, variableNames, basic });
+    return new SimplexTableau(
+      matrix,
+      right,
+      prices,
+      variableNames,
+      basic,
+      problem.constant ?? zero,
+    );
   }
 
-  function linearResult(problem, table, status, route) {
+  function chooseRowSign(problem, row, originalVarCount) {
+    const relation = problem.relations[row];
+    if (relation === '>=') {
+      return one.negate();
+    }
+    if (relation !== '=') {
+      return one;
+    }
+
+    for (let col = 0; col < originalVarCount; col += 1) {
+      const elem = problem.constraints[row][col];
+      if (elem.sign !== 0 && isUnitColumn(problem.constraints, row, col)) {
+        return elem.sign > 0 ? one : one.negate();
+      }
+    }
+    return one;
+  }
+
+  function isUnitColumn(matrix, targetRow, col) {
+    for (let row = 0; row < matrix.length; row += 1) {
+      if (row !== targetRow && matrix[row][col].sign !== 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function buildResult(problem, table, status, route) {
     if (status !== 'optimal') {
       return { table, status, route, point: [], value: null };
     }
-
-    const point = table.point().slice(0, problem.objective.length);
-    const value = dot(problem.objective, point);
+    const point = table.extractPoint().slice(0, problem.objective.length);
+    const value = dotProduct(problem.objective, point);
     return { table, status, route, point, value };
   }
 
-  function dot(left, right) {
+  function dotProduct(left, right) {
     let total = zero;
-    for (const [index, value] of left.entries()) {
-      total = total.plus(value.times(right[index]));
+    for (let i = 0; i < left.length; i += 1) {
+      total = total.plus(left[i].times(right[i]));
     }
     return total;
   }
-
-  const indices = length => Array.from({ length }, (_, index) => index);
 
   return { run };
 })();

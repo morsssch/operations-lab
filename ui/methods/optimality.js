@@ -2,7 +2,16 @@ globalThis.labOptimality = (() => {
   const { zero, one, number } = labMath;
   const { parseProblem } = labProblem;
   const { linear, optimalityReport, response } = labReports;
-  const limit = 300;
+
+  const MAX_STEPS = 300;
+  const FLIPPED_SIGN = { '<=': '>=', '>=': '<=', '=': '=' };
+
+  const RESULT_MESSAGES = {
+    optimal: 'Заданный план оптимален.',
+    basis_infeasible: 'Заданный план недопустим.',
+    basis_not_optimal: 'Заданный план допустим, но не оптимален.',
+    limit: 'Достигнут предел поиска допустимого двойственного плана.',
+  };
 
   function run(data) {
     const problem = parseProblem(data);
@@ -10,48 +19,61 @@ globalThis.labOptimality = (() => {
       throw new Error('Введите заданный план. Длина плана должна совпадать с числом переменных.');
     }
 
-    const plan = data.plan.map((value, index) => number(value, `Заданный план, x${index + 1}`));
-    const result = checkPlan(problem, plan);
-    return response(result.status, messages[result.status], optimalityReport(problem, result), {
-      y: result.point?.map(String),
-      value: result.status === 'optimal' ? String(result.primalValue) : null,
+    const plan = [];
+    for (let i = 0; i < data.plan.length; i += 1) {
+      plan.push(number(data.plan[i], `Заданный план, x${i + 1}`));
+    }
+
+    const result = checkPlanOptimality(problem, plan);
+    const yStrings = result.point ? result.point.map(String) : undefined;
+    const valueString = result.status === 'optimal' ? String(result.primalValue) : null;
+
+    return response(result.status, RESULT_MESSAGES[result.status], optimalityReport(problem, result), {
+      y: yStrings,
+      value: valueString,
     });
   }
 
-  function checkPlan(problem, plan) {
-    const model = dualModel(problem);
-    const primal = problem.constraints.map((row, index) => {
-      const left = dot(row, plan);
-      const right = problem.bounds[index];
-      const relation = problem.relations[index];
-      return { left, right, relation, valid: satisfies(left, relation, right) };
-    });
-    const negative = plan.flatMap((value, index) => value.sign < 0 ? [index] : []);
-    const result = { model, plan, primal, negative };
-    if (negative.length || primal.some(item => !item.valid)) {
+  // проверка плана на оптимальность по теореме о дополняющей нежесткости
+  function checkPlanOptimality(problem, plan) {
+    const model = buildDualModel(problem);
+
+    // шаг 1 проверяем допустимость заданного плана x
+    const primal = checkPrimalConstraints(problem, plan);
+    const negative = findNegativeComponents(plan);
+
+    const hasViolatedConstraint = primal.some(item => !item.valid);
+    if (negative.length > 0 || hasViolatedConstraint) {
       return {
-        ...result,
+        model,
+        plan,
+        primal,
+        negative,
         status: 'basis_infeasible',
         reason: 'Заданный план недопустим.',
       };
     }
 
-    const positive = plan.flatMap((value, index) => value.sign > 0 ? [index] : []);
-    const strict = primal.flatMap(({ left, right }, index) =>
-      left.compare(right) !== 0 ? [index] : [],
-    );
+    // шаг 2 находим множества J где xj больше 0 и I где неравенство строгое
+    const positive = findPositiveComponents(plan);
+    const strict = findStrictConstraints(primal);
 
-    const tightDualConstraints = positive.map(index =>
-      [...model.columns[index], problem.objective[index]],
-    );
-    const zeroDualVariables = strict.map(index => {
-      const unitRow = model.names.map((_, column) => index === column ? one : zero);
-      return [...unitRow, zero];
-    });
-    const equations = [...tightDualConstraints, ...zeroDualVariables];
-    const system = solveEquations(equations, model.names.length);
-    const primalValue = dot(problem.objective, plan);
-    const details = { ...result, positive, strict, equations, system, primalValue };
+    // шаг 3 составляем систему уравнений дополняющей нежесткости для вектора y
+    const equations = buildComplementaryEquations(problem, model, positive, strict);
+    const system = solveLinearSystem(equations, model.names.length);
+    const primalValue = dotProduct(problem.objective, plan);
+
+    const details = {
+      model,
+      plan,
+      primal,
+      negative,
+      positive,
+      strict,
+      equations,
+      system,
+      primalValue,
+    };
 
     if (!system.consistent) {
       return {
@@ -61,13 +83,15 @@ globalThis.labOptimality = (() => {
       };
     }
 
+    // шаг 4 проверяем найденный y в двойственной задаче
     let point = system.solution;
-    let verification = inspectDual(problem, model, point);
+    let verification = checkDualVector(problem, model, point);
     const hasFreeVariables = system.pivots.length < model.names.length;
     const familySearch = hasFreeVariables && !verification.valid;
 
+    // если в системе остались свободные переменные и нулевой вариант не подошел ищем допустимый y
     if (familySearch) {
-      const candidate = findDualPoint(problem, model, equations);
+      const candidate = searchFeasibleDualVector(problem, model, equations);
       if (candidate.status === 'limit') {
         return {
           ...details,
@@ -88,13 +112,15 @@ globalThis.labOptimality = (() => {
       }
 
       point = candidate.point;
-      verification = inspectDual(problem, model, point);
+      verification = checkDualVector(problem, model, point);
     }
 
-    const dualValue = dot(problem.bounds, point);
+    // шаг 5 сравниваем значения прямой и двойственной целевых функций
+    const dualValue = dotProduct(problem.bounds, point);
     const equalObjectives = primalValue.compare(dualValue) === 0;
-    const optimal = verification.valid && equalObjectives;
-    const reason = optimal
+    const isOptimal = verification.valid && equalObjectives;
+
+    const reason = isOptimal
       ? 'План допустим, двойственные условия выполнены и значения целей равны.'
       : 'Найденный двойственный вектор нарушает условия двойственной задачи.';
 
@@ -104,340 +130,542 @@ globalThis.labOptimality = (() => {
       point,
       verification,
       dualValue,
-      status: optimal ? 'optimal' : 'basis_not_optimal',
+      status: isOptimal ? 'optimal' : 'basis_not_optimal',
       reason,
     };
   }
 
-  function findDualPoint(problem, model, equations) {
-    const parts = model.domains.flatMap((sign, row) => {
-      const positive = { row, factor: one };
-      const negative = { row, factor: one.negate() };
-      if (sign === null) return [positive, negative];
-      return [sign === '>=' ? positive : negative];
-    });
-
-    const convertRow = row => parts.map(({ row: index, factor }) => row[index].times(factor));
-    const equalityBounds = equations.map(row => row[row.length - 1]);
-    const dualRelations = model.columns.map(() => model.relation);
-    const { table, status } = artificialBasis({
-      originalWidth: parts.length,
-      constraints: [...model.columns, ...equations].map(convertRow),
-      bounds: [...problem.objective, ...equalityBounds],
-      relations: [...dualRelations, ...equations.map(() => '=')],
-    });
-    if (status !== 'optimal') return { status };
-
-    const point = model.names.map(() => zero);
-    const values = table.point();
-    for (const [index, { row, factor }] of parts.entries()) {
-      const contribution = values[index].times(factor);
-      point[row] = point[row].plus(contribution);
+  function checkPrimalConstraints(problem, plan) {
+    const result = [];
+    for (let i = 0; i < problem.constraints.length; i += 1) {
+      const left = dotProduct(problem.constraints[i], plan);
+      const right = problem.bounds[i];
+      const relation = problem.relations[i];
+      result.push({
+        left,
+        right,
+        relation,
+        valid: checkRelation(left, relation, right),
+      });
     }
-    return { status, point };
+    return result;
   }
 
-  function reduceRows(rows, width) {
-    const matrix = rows.map(row => row.slice());
-    const pivots = [];
-
-    for (let column = 0; column < width; column += 1) {
-      const nextRow = pivots.length;
-      const source = matrix.findIndex((row, index) => index >= nextRow && row[column].sign !== 0);
-      if (source === -1) continue;
-
-      [matrix[nextRow], matrix[source]] = [matrix[source], matrix[nextRow]];
-      const pivot = matrix[nextRow][column];
-      const normalized = matrix[nextRow].map(value => value.over(pivot));
-      matrix[nextRow] = normalized;
-
-      for (const [index, row] of matrix.entries()) {
-        const scale = row[column];
-        if (index === nextRow || !scale.sign) continue;
-
-        matrix[index] = row.map((value, position) =>
-          value.minus(scale.times(normalized[position])),
-        );
+  function findNegativeComponents(plan) {
+    const result = [];
+    for (let i = 0; i < plan.length; i += 1) {
+      if (plan[i].sign < 0) {
+        result.push(i);
       }
-      pivots.push(column);
     }
-    return { matrix, pivots };
+    return result;
   }
 
-  function solveEquations(rows, width) {
-    const { matrix, pivots } = reduceRows(rows, width);
-    const consistent = matrix.slice(pivots.length).every(row => !row[width].sign);
-    const solution = indices(width).map(() => zero);
-    for (const [index, column] of pivots.entries()) {
-      solution[column] = matrix[index][width];
+  function findPositiveComponents(plan) {
+    const result = [];
+    for (let i = 0; i < plan.length; i += 1) {
+      if (plan[i].sign > 0) {
+        result.push(i);
+      }
     }
-    return { matrix, pivots, consistent, solution };
+    return result;
   }
 
-  function dualModel(problem) {
-    const maximum = problem.sense === 'max';
-    const columns = problem.objective.map((_, index) => problem.constraints.map(row => row[index]));
-    const names = problem.bounds.map((_, index) => `y${index + 1}`);
-    const relation = maximum ? '>=' : '<=';
-    const domains = problem.relations.map(sign => {
-      if (sign === '=') return null;
-      return (sign === '<=') === maximum ? '>=' : '<=';
-    });
+  function findStrictConstraints(primal) {
+    const result = [];
+    for (let i = 0; i < primal.length; i += 1) {
+      if (primal[i].left.compare(primal[i].right) !== 0) {
+        result.push(i);
+      }
+    }
+    return result;
+  }
 
-    const inequalities = columns.map((column, index) => {
-      const left = linear(column, names);
-      return `${left} ${relation} ${problem.objective[index]}`;
-    });
-    const signConditions = domains.map((sign, index) => {
-      const condition = sign ? sign + ' 0' : 'любого знака';
-      return `${names[index]} ${condition}`;
-    });
+  function buildComplementaryEquations(problem, model, positive, strict) {
+    const equations = [];
+
+    // для каждого j из J двойственное ограничение превращается в равенство
+    for (let i = 0; i < positive.length; i += 1) {
+      const colIndex = positive[i];
+      const row = model.columns[colIndex].slice();
+      row.push(problem.objective[colIndex]);
+      equations.push(row);
+    }
+
+    // для каждого i из I двойственная переменная yi равна нулю
+    for (let k = 0; k < strict.length; k += 1) {
+      const varIndex = strict[k];
+      const row = [];
+      for (let col = 0; col < model.names.length; col += 1) {
+        row.push(col === varIndex ? one : zero);
+      }
+      row.push(zero);
+      equations.push(row);
+    }
+
+    return equations;
+  }
+
+  // построение двойственной задачи по прямой
+  function buildDualModel(problem) {
+    const isMax = problem.sense === 'max';
+    const varCount = problem.objective.length;
+    const rowCount = problem.bounds.length;
+
+    const columns = [];
+    for (let j = 0; j < varCount; j += 1) {
+      const col = [];
+      for (let i = 0; i < rowCount; i += 1) {
+        col.push(problem.constraints[i][j]);
+      }
+      columns.push(col);
+    }
+
+    const names = [];
+    for (let i = 0; i < rowCount; i += 1) {
+      names.push(`y${i + 1}`);
+    }
+
+    const relation = isMax ? '>=' : '<=';
+    const domains = [];
+    for (let i = 0; i < rowCount; i += 1) {
+      const sign = problem.relations[i];
+      if (sign === '=') {
+        domains.push(null);
+      } else if ((sign === '<=') === isMax) {
+        domains.push('>=');
+      } else {
+        domains.push('<=');
+      }
+    }
+
+    const inequalities = [];
+    for (let j = 0; j < varCount; j += 1) {
+      const leftText = linear(columns[j], names);
+      inequalities.push(`${leftText} ${relation} ${problem.objective[j]}`);
+    }
+
+    const signConditions = [];
+    for (let i = 0; i < rowCount; i += 1) {
+      const cond = domains[i] ? domains[i] + ' 0' : 'любого знака';
+      signConditions.push(`${names[i]} ${cond}`);
+    }
 
     const statement = [
-      `g(y) = ${linear(problem.bounds, names)} → ${maximum ? 'min' : 'max'}`,
+      `g(y) = ${linear(problem.bounds, names)} → ${isMax ? 'min' : 'max'}`,
       ...inequalities,
       signConditions.join(', '),
     ];
+
     return { columns, domains, relation, names, statement };
   }
 
-  function satisfies(left, relation, right) {
-    const order = left.compare(right);
-    if (relation === '=') return order === 0;
-    return relation === '<=' ? order <= 0 : order >= 0;
+  function checkDualVector(problem, model, point) {
+    const constraints = [];
+    let allConstraintsValid = true;
+    for (let j = 0; j < model.columns.length; j += 1) {
+      const left = dotProduct(model.columns[j], point);
+      const right = problem.objective[j];
+      const valid = checkRelation(left, model.relation, right);
+      if (!valid) allConstraintsValid = false;
+      constraints.push({ left, right, relation: model.relation, valid });
+    }
+
+    const signs = [];
+    let allSignsValid = true;
+    for (let i = 0; i < point.length; i += 1) {
+      const relation = model.domains[i];
+      const valid = relation === null || checkRelation(point[i], relation, zero);
+      if (!valid) allSignsValid = false;
+      signs.push({ value: point[i], relation, valid });
+    }
+
+    return {
+      constraints,
+      signs,
+      valid: allConstraintsValid && allSignsValid,
+    };
   }
 
-  function inspectDual(problem, model, point) {
-    const constraints = model.columns.map((column, index) => {
-      const left = dot(column, point);
-      const right = problem.objective[index];
-      return { left, right, relation: model.relation, valid: satisfies(left, model.relation, right) };
-    });
-    const signs = point.map((value, index) => {
-      const relation = model.domains[index];
-      return { value, relation, valid: relation === null || satisfies(value, relation, zero) };
-    });
-    const valid = constraints.every(item => item.valid) && signs.every(item => item.valid);
-    return { constraints, signs, valid };
+  function checkRelation(left, relation, right) {
+    const cmp = left.compare(right);
+    if (relation === '=') return cmp === 0;
+    if (relation === '<=') return cmp <= 0;
+    return cmp >= 0;
   }
 
-  function artificialBasis(problem) {
-    const table = createFeasibleTableau(problem);
-    if (!table.artificial.size) {
+  // решение системы линейных уравнений методом гаусса
+  function solveLinearSystem(rows, varCount) {
+    const matrix = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      matrix.push(rows[i].slice());
+    }
+
+    const pivots = [];
+    for (let col = 0; col < varCount; col += 1) {
+      const nextRow = pivots.length;
+      let foundRow = -1;
+      for (let r = nextRow; r < matrix.length; r += 1) {
+        if (matrix[r][col].sign !== 0) {
+          foundRow = r;
+          break;
+        }
+      }
+      if (foundRow === -1) continue;
+
+      const temp = matrix[nextRow];
+      matrix[nextRow] = matrix[foundRow];
+      matrix[foundRow] = temp;
+
+      const pivot = matrix[nextRow][col];
+      for (let c = 0; c < matrix[nextRow].length; c += 1) {
+        matrix[nextRow][c] = matrix[nextRow][c].over(pivot);
+      }
+
+      for (let r = 0; r < matrix.length; r += 1) {
+        if (r === nextRow) continue;
+        const factor = matrix[r][col];
+        if (!factor.sign) continue;
+
+        for (let c = 0; c < matrix[r].length; c += 1) {
+          matrix[r][c] = matrix[r][c].minus(factor.times(matrix[nextRow][c]));
+        }
+      }
+      pivots.push(col);
+    }
+
+    let consistent = true;
+    for (let r = pivots.length; r < matrix.length; r += 1) {
+      if (matrix[r][varCount].sign !== 0) {
+        consistent = false;
+        break;
+      }
+    }
+
+    const solution = [];
+    for (let col = 0; col < varCount; col += 1) {
+      solution.push(zero);
+    }
+    for (let i = 0; i < pivots.length; i += 1) {
+      solution[pivots[i]] = matrix[i][varCount];
+    }
+
+    return { matrix, pivots, consistent, solution };
+  }
+
+  // поиск допустимого вектора y при наличии свободных переменных через первую фазу миб
+  function searchFeasibleDualVector(problem, model, equations) {
+    const parts = [];
+    for (let i = 0; i < model.domains.length; i += 1) {
+      const sign = model.domains[i];
+      if (sign === null) {
+        parts.push({ row: i, factor: one });
+        parts.push({ row: i, factor: one.negate() });
+      } else if (sign === '>=') {
+        parts.push({ row: i, factor: one });
+      } else {
+        parts.push({ row: i, factor: one.negate() });
+      }
+    }
+
+    const constraints = [];
+    const bounds = [];
+    const relations = [];
+
+    for (let j = 0; j < model.columns.length; j += 1) {
+      constraints.push(convertDualRow(model.columns[j], parts));
+      bounds.push(problem.objective[j]);
+      relations.push(model.relation);
+    }
+
+    for (let i = 0; i < equations.length; i += 1) {
+      const eq = equations[i];
+      constraints.push(convertDualRow(eq, parts));
+      bounds.push(eq[eq.length - 1]);
+      relations.push('=');
+    }
+
+    const phaseOne = runPhaseOneFeasibility({
+      originalWidth: parts.length,
+      constraints,
+      bounds,
+      relations,
+    });
+    if (phaseOne.status !== 'optimal') {
+      return { status: phaseOne.status };
+    }
+
+    const point = [];
+    for (let i = 0; i < model.names.length; i += 1) {
+      point.push(zero);
+    }
+
+    const values = phaseOne.table.extractPoint();
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      point[part.row] = point[part.row].plus(values[i].times(part.factor));
+    }
+
+    return { status: 'optimal', point };
+  }
+
+  function convertDualRow(row, parts) {
+    const converted = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      converted.push(row[parts[i].row].times(parts[i].factor));
+    }
+    return converted;
+  }
+
+  function runPhaseOneFeasibility(subproblem) {
+    const table = buildPhaseOneTableau(subproblem);
+    if (table.artificial.size === 0) {
       return { table, status: 'optimal' };
     }
 
-    const status = optimizeFeasibleBasis(table);
+    const status = optimizePhaseOne(table);
     if (status !== 'optimal') {
       return { table, status: 'limit' };
     }
 
+    const isFeasible = table.calculateObjective().sign === 0;
     return {
       table,
-      status: table.objective().sign ? 'infeasible' : 'optimal',
+      status: isFeasible ? 'optimal' : 'infeasible',
     };
   }
 
-  function optimizeFeasibleBasis(table) {
-    if (table.right.some(value => value.sign < 0)) {
-      throw new Error('Для прямого симплекса нужен допустимый начальный план.');
-    }
+  function optimizePhaseOne(table) {
+    const visitedBases = new Set();
+    let useBlandRule = false;
 
-    const visited = new Set();
-    let useBland = false;
-
-    for (let iteration = 0; iteration <= limit; iteration += 1) {
-      const estimates = table.estimates();
-      const enteringOptions = table.nonbasic.filter(column =>
-        !table.artificial.has(column) && estimates[column].sign < 0,
-      );
-
-      if (!enteringOptions.length) {
-        return 'optimal';
-      }
-      if (iteration === limit) break;
-
-      const key = table.basic.slice().sort((first, second) => first - second).join(',');
-      if (!useBland && visited.has(key)) {
-        useBland = true;
-      }
-      visited.add(key);
-
-      enteringOptions.sort((first, second) => {
-        const byEstimate = useBland ? 0 : estimates[first].compare(estimates[second]);
-        return byEstimate || first - second;
-      });
-
-      const entering = enteringOptions[0];
-      const ratios = table.matrix.map((row, index) => {
-        const coefficient = row[entering];
-        return coefficient.sign > 0 ? table.right[index].over(coefficient) : null;
-      });
-      const leavingOptions = [];
-
-      for (const [row, ratio] of ratios.entries()) {
-        if (ratio !== null) {
-          leavingOptions.push(row);
+    for (let step = 0; step <= MAX_STEPS; step += 1) {
+      const estimates = table.calculateEstimates();
+      const negativeColumns = [];
+      for (let i = 0; i < table.nonbasic.length; i += 1) {
+        const col = table.nonbasic[i];
+        if (!table.artificial.has(col) && estimates[col].sign < 0) {
+          negativeColumns.push(col);
         }
       }
 
-      if (!leavingOptions.length) {
-        return 'unbounded';
+      if (negativeColumns.length === 0) return 'optimal';
+      if (step === MAX_STEPS) break;
+
+      const copy = table.basic.slice().sort((a, b) => a - b);
+      const key = copy.join(',');
+      if (!useBlandRule && visitedBases.has(key)) {
+        useBlandRule = true;
+      }
+      visitedBases.add(key);
+
+      let pivotCol = negativeColumns[0];
+      for (let i = 1; i < negativeColumns.length; i += 1) {
+        const col = negativeColumns[i];
+        if (useBlandRule) {
+          if (col < pivotCol) pivotCol = col;
+        } else {
+          const cmp = estimates[col].compare(estimates[pivotCol]);
+          if (cmp < 0 || (cmp === 0 && col < pivotCol)) pivotCol = col;
+        }
       }
 
-      leavingOptions.sort((first, second) => {
-        const byRatio = ratios[first].compare(ratios[second]);
-        return byRatio || table.basic[first] - table.basic[second];
-      });
+      let pivotRow = -1;
+      let bestRatio = null;
+      for (let r = 0; r < table.matrix.length; r += 1) {
+        const elem = table.matrix[r][pivotCol];
+        if (elem.sign <= 0) continue;
+        const ratio = table.right[r].over(elem);
+        if (pivotRow === -1) {
+          pivotRow = r;
+          bestRatio = ratio;
+        } else {
+          const cmp = ratio.compare(bestRatio);
+          if (cmp < 0 || (cmp === 0 && table.basic[r] < table.basic[pivotRow])) {
+            pivotRow = r;
+            bestRatio = ratio;
+          }
+        }
+      }
 
-      const leaving = leavingOptions[0];
-      table.exchange(leaving, entering);
+      if (pivotRow === -1) return 'unbounded';
+      table.recalculateTableau(pivotRow, pivotCol);
     }
 
     return 'limit';
   }
 
-  const flipped = { '<=': '>=', '>=': '<=', '=': '=' };
-
-  class Tableau {
-    constructor({
-      matrix, right, prices, basic, artificial,
-    }) {
+  class PhaseOneTableau {
+    constructor(matrix, right, prices, basic, artificial) {
       this.matrix = matrix;
       this.right = right;
       this.prices = prices;
       this.basic = basic;
-      this.nonbasic = indices(prices.length).filter(column => !basic.includes(column));
       this.artificial = artificial;
-    }
-
-    basicPrices() {
-      return this.basic.map(column => this.prices[column]);
-    }
-
-    estimates() {
-      const basicPrices = this.basicPrices();
-      return this.prices.map((price, column) => {
-        const coefficients = this.matrix.map(row => row[column]);
-        const impliedPrice = dot(basicPrices, coefficients);
-        return impliedPrice.minus(price);
-      });
-    }
-
-    objective() {
-      return dot(this.basicPrices(), this.right);
-    }
-
-    exchange(leavingRow, enteringColumn) {
-      const pivot = this.matrix[leavingRow][enteringColumn];
-      if (!pivot.sign) {
-        throw new Error('Нулевой разрешающий элемент.');
-      }
-
-      const pivotRow = this.matrix[leavingRow].map(value => value.over(pivot));
-      const pivotRight = this.right[leavingRow].over(pivot);
-
-      for (const [rowIndex, row] of this.matrix.entries()) {
-        const scale = row[enteringColumn];
-        if (rowIndex === leavingRow || !scale.sign) {
-          continue;
+      this.nonbasic = [];
+      for (let col = 0; col < prices.length; col += 1) {
+        if (!basic.includes(col)) {
+          this.nonbasic.push(col);
         }
-
-        this.matrix[rowIndex] = row.map((value, column) =>
-          value.minus(scale.times(pivotRow[column])),
-        );
-        this.right[rowIndex] = this.right[rowIndex].minus(scale.times(pivotRight));
       }
-
-      this.matrix[leavingRow] = pivotRow;
-      this.right[leavingRow] = pivotRight;
-
-      const freePosition = this.nonbasic.indexOf(enteringColumn);
-      this.nonbasic[freePosition] = this.basic[leavingRow];
-      this.basic[leavingRow] = enteringColumn;
     }
 
-    point() {
-      const point = this.prices.map(() => zero);
-      for (const [row, column] of this.basic.entries()) {
-        point[column] = this.right[row];
+    getBasicPrices() {
+      const result = [];
+      for (let r = 0; r < this.basic.length; r += 1) {
+        result.push(this.prices[this.basic[r]]);
+      }
+      return result;
+    }
+
+    calculateEstimates() {
+      const basicPrices = this.getBasicPrices();
+      const estimates = [];
+      for (let col = 0; col < this.prices.length; col += 1) {
+        let sum = zero;
+        for (let r = 0; r < this.matrix.length; r += 1) {
+          sum = sum.plus(basicPrices[r].times(this.matrix[r][col]));
+        }
+        estimates.push(sum.minus(this.prices[col]));
+      }
+      return estimates;
+    }
+
+    calculateObjective() {
+      return dotProduct(this.getBasicPrices(), this.right);
+    }
+
+    recalculateTableau(pivotRow, pivotCol) {
+      const pivot = this.matrix[pivotRow][pivotCol];
+      if (!pivot.sign) throw new Error('Нулевой разрешающий элемент.');
+
+      const colCount = this.matrix[pivotRow].length;
+      const newPivotRow = [];
+      for (let col = 0; col < colCount; col += 1) {
+        newPivotRow.push(this.matrix[pivotRow][col].over(pivot));
+      }
+      const newPivotRight = this.right[pivotRow].over(pivot);
+
+      for (let r = 0; r < this.matrix.length; r += 1) {
+        if (r === pivotRow) continue;
+        const factor = this.matrix[r][pivotCol];
+        if (!factor.sign) continue;
+
+        const updatedRow = [];
+        for (let col = 0; col < colCount; col += 1) {
+          updatedRow.push(this.matrix[r][col].minus(factor.times(newPivotRow[col])));
+        }
+        this.matrix[r] = updatedRow;
+        this.right[r] = this.right[r].minus(factor.times(newPivotRight));
+      }
+
+      this.matrix[pivotRow] = newPivotRow;
+      this.right[pivotRow] = newPivotRight;
+
+      const freePos = this.nonbasic.indexOf(pivotCol);
+      this.nonbasic[freePos] = this.basic[pivotRow];
+      this.basic[pivotRow] = pivotCol;
+    }
+
+    extractPoint() {
+      const point = [];
+      for (let col = 0; col < this.prices.length; col += 1) {
+        point.push(zero);
+      }
+      for (let r = 0; r < this.basic.length; r += 1) {
+        point[this.basic[r]] = this.right[r];
       }
       return point;
     }
   }
 
-  function createFeasibleTableau(problem) {
-    const { originalWidth, constraints, bounds, relations } = problem;
-    const rowCount = bounds.length;
-    const prices = Array(originalWidth).fill(zero);
-    const basic = bounds.map(() => -1);
+  function buildPhaseOneTableau(subproblem) {
+    const rowCount = subproblem.bounds.length;
+    const originalWidth = subproblem.originalWidth;
+    const prices = [];
+    for (let col = 0; col < originalWidth; col += 1) {
+      prices.push(zero);
+    }
 
-    const rowSigns = bounds.map(value => value.sign < 0 ? one.negate() : one);
-    const matrix = constraints.map((row, index) => row.map(value => value.times(rowSigns[index])));
-    const right = bounds.map((value, index) => value.times(rowSigns[index]));
+    const basic = [];
+    const rowSigns = [];
+    const matrix = [];
+    const right = [];
+    for (let r = 0; r < rowCount; r += 1) {
+      basic.push(-1);
+      const signFactor = subproblem.bounds[r].sign < 0 ? one.negate() : one;
+      rowSigns.push(signFactor);
+
+      const scaledRow = [];
+      for (let col = 0; col < originalWidth; col += 1) {
+        scaledRow.push(subproblem.constraints[r][col].times(signFactor));
+      }
+      matrix.push(scaledRow);
+      right.push(subproblem.bounds[r].times(signFactor));
+    }
 
     const artificial = new Set();
 
-    function appendColumn(rowIndex, entry, price = zero) {
-      const column = prices.length;
+    function addColumn(targetRow, coeff, price) {
+      const colIndex = prices.length;
       prices.push(price);
-      matrix.forEach((row, index) => row.push(index === rowIndex ? entry : zero));
-      return column;
+      for (let r = 0; r < rowCount; r += 1) {
+        matrix[r].push(r === targetRow ? coeff : zero);
+      }
+      return colIndex;
     }
 
-    for (const [rowIndex, relation] of relations.entries()) {
-      const sign = rowSigns[rowIndex].sign < 0 ? flipped[relation] : relation;
+    for (let r = 0; r < rowCount; r += 1) {
+      let sign = subproblem.relations[r];
+      if (rowSigns[r].sign < 0) sign = FLIPPED_SIGN[sign];
       if (sign === '=') continue;
 
-      const coefficient = sign === '<=' ? one : one.negate();
-      const column = appendColumn(rowIndex, coefficient);
-      if (sign === '<=') basic[rowIndex] = column;
+      const coeff = sign === '<=' ? one : one.negate();
+      const col = addColumn(r, coeff, zero);
+      if (sign === '<=') basic[r] = col;
     }
 
-    for (let row = 0; row < rowCount; row += 1) {
-      if (basic[row] !== -1) continue;
+    for (let r = 0; r < rowCount; r += 1) {
+      if (basic[r] !== -1) continue;
 
-      for (let column = 0; column < originalWidth; column += 1) {
-        const pivot = matrix[row][column];
-        const isBasicColumn = pivot.sign > 0 && matrix.every((line, index) =>
-          index === row || !line[column].sign,
-        );
-        if (!isBasicColumn) continue;
-
-        matrix[row] = matrix[row].map(value => value.over(pivot));
-        right[row] = right[row].over(pivot);
-        basic[row] = column;
-        break;
+      for (let col = 0; col < originalWidth; col += 1) {
+        const elem = matrix[r][col];
+        let isUnit = elem.sign > 0;
+        if (isUnit) {
+          for (let other = 0; other < rowCount; other += 1) {
+            if (other !== r && matrix[other][col].sign !== 0) {
+              isUnit = false;
+              break;
+            }
+          }
+        }
+        if (isUnit) {
+          for (let c = 0; c < matrix[r].length; c += 1) {
+            matrix[r][c] = matrix[r][c].over(elem);
+          }
+          right[r] = right[r].over(elem);
+          basic[r] = col;
+          break;
+        }
       }
 
-      if (basic[row] !== -1) continue;
-
-      const column = appendColumn(row, one, one.negate());
-      basic[row] = column;
-      artificial.add(column);
+      if (basic[r] === -1) {
+        const col = addColumn(r, one, one.negate());
+        basic[r] = col;
+        artificial.add(col);
+      }
     }
 
-    return new Tableau({
-      matrix, right, prices, basic, artificial,
-    });
+    return new PhaseOneTableau(matrix, right, prices, basic, artificial);
   }
 
-  function dot(left, right) {
+  function dotProduct(left, right) {
     let total = zero;
-    for (const [index, value] of left.entries()) {
-      total = total.plus(value.times(right[index]));
+    for (let i = 0; i < left.length; i += 1) {
+      total = total.plus(left[i].times(right[i]));
     }
     return total;
   }
-
-  const indices = length => Array.from({ length }, (_, index) => index);
-
-  const messages = {
-    optimal: 'Заданный план оптимален.',
-    basis_infeasible: 'Заданный план недопустим.',
-    basis_not_optimal: 'Заданный план допустим, но не оптимален.',
-    limit: 'Оптимальность плана не установлена.',
-  };
 
   return { run };
 })();
