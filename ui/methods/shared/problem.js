@@ -23,6 +23,11 @@ globalThis.labProblem = (() => {
     }
     const sense = data.sense ?? 'max';
     if (sense !== 'min' && sense !== 'max') throw new Error('Цель должна быть max или min.');
+    const rawFree = Array.isArray(data.free) ? data.free : [];
+    const free = [...new Set(rawFree.map(Number))].sort((a, b) => a - b);
+    if (free.some(j => !Number.isInteger(j) || j < 0 || j >= data.c.length)) {
+      throw new Error('Номер переменной без ограничения на знак выходит за пределы задачи.');
+    }
 
     return {
       objective: data.c.map((value, column) => number(value, `Коэффициент при x${column + 1} в цели`)),
@@ -31,6 +36,7 @@ globalThis.labProblem = (() => {
       bounds: data.b.map((value, index) => number(value, `Правая часть строки ${index + 1}`)),
       relations: data.signs.map(sign => signs[sign]),
       sense,
+      free,
     };
   }
 

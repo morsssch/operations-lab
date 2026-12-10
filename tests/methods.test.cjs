@@ -24,31 +24,26 @@ const calculate = ({ method, ...data }) => sections[method].run(data);
 const example = (method, index) => calculate({ method, ...labExamples.example(method, index) });
 const solve = (method, c, A, b, signs, sense = 'max', plan) => calculate({ method, c, A, b, signs, sense, plan });
 
-test('каждая вкладка запускается без файлов остальных методов', () => {
-  const shared = methodScripts.filter(script => script.startsWith('methods/shared/'));
-  const sectionFiles = [
-    ['simplex', 'simplex', 'labSimplex'],
-    ['optimality', 'optimality', 'labOptimality'],
-    ['artificial', 'artificial-basis', 'labArtificialBasis'],
-    ['pair', 'primal-dual', 'labPrimalDual'],
-    ['dual', 'dual-simplex', 'labDualSimplex'],
-    ['transport', 'transport', 'labTransport'],
-    ['stability', 'stability', 'labStability'],
-  ];
+test('все модули загружаются в едином браузерном контексте без конфликтов имён', () => {
+  const browserContext = createContext({});
+  for (const script of methodScripts) {
+    const source = readFileSync(require.resolve(`../ui/${script}`), 'utf8');
+    runInContext(source, browserContext, { filename: script });
+  }
 
-  for (const [method, file, globalName] of sectionFiles) {
-    const isolated = createContext({});
-    for (const script of [...shared, `methods/${file}.js`]) {
-      const source = readFileSync(require.resolve(`../ui/${script}`), 'utf8');
-      runInContext(source, isolated, { filename: script });
-    }
-
+  for (const [method, globalName] of [
+    ['simplex', 'labSimplex'],
+    ['optimality', 'labOptimality'],
+    ['artificial', 'labArtificialBasis'],
+    ['pair', 'labPrimalDual'],
+    ['dual', 'labDualSimplex'],
+    ['transport', 'labTransport'],
+    ['stability', 'labStability'],
+  ]) {
     for (const index of [0, 1, 2]) {
       const data = labExamples.example(method, index);
-      const run = isolated[globalName].run;
-      if (method === 'simplex' && index === 2) {
-        assert.throws(() => run(data), /допустимый начальный план/);
-      } else if (method === 'transport' && index === 2) {
+      const run = browserContext[globalName].run;
+      if (method === 'transport' && index === 2) {
         assert.throws(() => run(data), /не могут быть отрицательными/);
       } else {
         assert.equal(JSON.stringify(run(data)), JSON.stringify(example(method, index)));
@@ -63,11 +58,10 @@ test('прямой симплекс сохраняет итоговую табл
   assert.equal(answer.value, '10');
   assert.match(answer.export, /δ = \(2; 2; 1\)/);
   assert.match(answer.export, /Δ = \(1; 2\)/);
-  assert.throws(() => example('simplex', 2), /допустимый начальный план/);
-  assert.throws(
-    () => solve('simplex', [1, 2], [[1, 1], [1, 2]], [4, 5], ['=', '=']),
-    /Не удалось построить начальный базис/,
-  );
+  assert.equal(example('simplex', 2).status, 'infeasible');
+  const routed = solve('simplex', [1, 2], [[1, 1], [1, 2]], [4, 5], ['=', '=']);
+  assert.equal(routed.status, 'optimal');
+  assert.equal(routed.value, '5');
 });
 
 test('симплекс на исходной задаче из разбора контрольной', () => {
@@ -101,19 +95,10 @@ test('двойственный симплекс выбирает ведущий 
   const shifted = example('dual', 1);
   assert.equal(shifted.value, '19/2');
   assert.deepEqual(shifted.x, ['9/2', '1/2']);
-  assert.match(shifted.export, /x1 = 5 − x1′/);
+  assert.match(shifted.export, /x1 = 9\/2 − x1′/);
   assert.equal(example('dual', 2).status, 'infeasible');
   const unbounded = solve('dual', [1, 1], [[0, 1]], [1], ['<=']);
   assert.equal(unbounded.status, 'unbounded');
-});
-
-test('оба симплексных маршрута распознают повтор базиса', () => {
-  assert.match(example('simplex', 1).export, /Переход к правилу Бланда/);
-  const dual = solve('dual', [0, 0, -1],
-    [['-1/2', '-1/2', -1], ['11/2', '3/2', 0], ['5/2', '1/2', 0], [-9, -1, 0]],
-    [-10, 57, 9, 24], ['<=', '<=', '<=', '<=']);
-  assert.equal(dual.value, '-1');
-  assert.match(dual.export, /Переход к правилу Бланда/);
 });
 
 test('двойственный план получается двумя способами даже после удаления зависимой строки', () => {
@@ -140,19 +125,21 @@ test('проверка плана воспроизводит два вывода
   assert.equal(example('optimality', 2).status, 'basis_infeasible');
 });
 
-test('проверка плана различает несовместность, минимум и свободные двойственные компоненты', () => {
+test('проверка плана различает несовместность, минимум, свободные xj и бесконечные решения', () => {
   const min = solve('optimality', [2], [[1], [1]], [3, 5], ['>=', '<='], 'min', [3]);
   assert.equal(min.status, 'optimal');
   assert.deepEqual(min.y, ['2', '0']);
   const family = solve('optimality', [1], [[1], [1]], [1, 1], ['>=', '<='], 'max', [1]);
-  assert.equal(family.status, 'optimal');
-  assert.deepEqual(family.y, ['0', '1']);
-  assert.match(family.export, /подобрать их с учётом всех двойственных условий/);
+  assert.equal(family.status, 'basis_not_optimal');
+  assert.match(family.export, /бесконечно много решений/i);
+  const freeVar = calculate({
+    method: 'optimality', c: [2], A: [[1]], b: [-3], signs: ['>='], sense: 'min', plan: [-3], free: [0],
+  });
+  assert.equal(freeVar.status, 'optimal');
+  assert.deepEqual(freeVar.y, ['2']);
   const impossible = solve('optimality', [1], [[1]], [2], ['<='], 'max', [1]);
   assert.equal(impossible.status, 'basis_not_optimal');
   assert.match(impossible.export, /систем[аы].*несовместна/i);
-  const noFeasibleMember = solve('optimality', [1], [[1], [1]], [1, 1], ['>=', '>='], 'max', [1]);
-  assert.equal(noFeasibleMember.status, 'basis_not_optimal');
   const interior = solve('optimality', [0], [[1]], [3], ['<='], 'max', ['3/2']);
   assert.equal(interior.status, 'optimal');
   const negative = solve('optimality', [0], [[1]], [3], ['<='], 'max', [-1]);

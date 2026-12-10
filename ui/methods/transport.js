@@ -1,476 +1,330 @@
-globalThis.labTransport = (() => {
-  const { zero, number } = labMath;
-  const { dimensions } = labProblem;
-  const { transportReport, response } = labReports;
+// Транспортная задача (метод потенциалов)
 
-  const MAX_STEPS = 400;
+const TRANSPORT_MAX_STEPS = 400;
 
-  function run(data) {
-    dimensions(data.costs, data.supply, data.demand, 30);
+function runTransportMethod(data) {
+  labProblem.dimensions(data.costs, data.supply, data.demand, 30);
 
-    const costs = [];
-    for (let i = 0; i < data.costs.length; i += 1) {
-      const row = [];
-      for (let j = 0; j < data.costs[i].length; j += 1) {
-        row.push(number(data.costs[i][j], `Тариф A${i + 1}, B${j + 1}`));
-      }
-      costs.push(row);
+  const costs = data.costs.map((row, i) =>
+    row.map((val, j) => labMath.number(val, `Тариф A${i + 1}, B${j + 1}`)),
+  );
+  const supply = data.supply.map((val, i) => labMath.number(val, `Запас A${i + 1}`));
+  const demand = data.demand.map((val, j) => labMath.number(val, `Потребность B${j + 1}`));
+
+  const result = solveTransport(costs, supply, demand, data.initial ?? 'northwest');
+  return labReports.response(result.status, result.message, labReports.transportReport(result), {
+    value: String(result.cost),
+  });
+}
+
+function solveTransport(costs, supply, demand, method) {
+  if (supply.some(v => v.sign < 0) || demand.some(v => v.sign < 0)) {
+    throw new Error('Запасы и потребности не могут быть отрицательными.');
+  }
+  if (method !== 'northwest' && method !== 'least_cost') {
+    throw new Error('Выберите способ построения начального плана.');
+  }
+
+  const dummy = balanceTask(costs, supply, demand);
+  const rowCount = supply.length;
+  const colCount = demand.length;
+  const allCells = [];
+  for (let r = 0; r < rowCount; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      allCells.push([r, c]);
     }
+  }
 
-    const supply = [];
-    for (let i = 0; i < data.supply.length; i += 1) {
-      supply.push(number(data.supply[i], `Запас A${i + 1}`));
-    }
+  // basis хранит числовые ключи (r * colCount + c) для надёжного поиска в Set
+  const { plan, basis } = buildInitialPlan(costs, supply, demand, method, allCells);
+  let currentCost = calculateTotalCost(plan, costs);
 
-    const demand = [];
-    for (let j = 0; j < data.demand.length; j += 1) {
-      demand.push(number(data.demand[j], `Потребность B${j + 1}`));
-    }
+  const steps = [];
+  const toCoords = key => [Math.floor(key / colCount), key % colCount];
 
-    const method = data.initial ?? 'northwest';
-    const result = solveTransport(costs, supply, demand, method);
-    return response(result.status, result.message, transportReport(result), {
-      value: String(result.cost),
+  function saveStep(title, comment, potentialData = {}, cycle = []) {
+    steps.push({
+      title,
+      comment,
+      ...potentialData,
+      cycle,
+      plan: plan.map(row => row.slice()),
+      basis: [...basis].map(toCoords),
+      cost: currentCost,
     });
   }
 
-  function solveTransport(costs, supply, demand, method) {
-    for (let i = 0; i < supply.length; i += 1) {
-      if (supply[i].sign < 0) {
-        throw new Error('Запасы и потребности не могут быть отрицательными.');
-      }
-    }
-    for (let j = 0; j < demand.length; j += 1) {
-      if (demand[j].sign < 0) {
-        throw new Error('Запасы и потребности не могут быть отрицательными.');
-      }
-    }
-    if (method !== 'northwest' && method !== 'least_cost') {
-      throw new Error('Выберите способ построения начального плана.');
-    }
+  const methodLabel = method === 'northwest'
+    ? 'Метод северо-западного угла.'
+    : 'Метод минимальной стоимости.';
+  saveStep(
+    'Начальный план',
+    `${methodLabel} При необходимости базис дополнен нулевыми клетками до дерева.`,
+  );
 
-    // балансировка задачи если запасы не равны потребностям
-    const dummy = balanceTask(costs, supply, demand);
+  let status = 'limit';
+  for (let step = 0; step <= TRANSPORT_MAX_STEPS; step += 1) {
+    const potentialData = calculatePotentials(costs, basis, colCount);
+    const { estimates } = potentialData;
 
-    const rowCount = supply.length;
-    const colCount = demand.length;
-    const allCells = [];
-    for (let r = 0; r < rowCount; r += 1) {
-      for (let c = 0; c < colCount; c += 1) {
-        allCells.push([r, c]);
-      }
-    }
-
-    // построение начального опорного плана
-    const { plan, basis } = buildInitialPlan(costs, supply, demand, method, allCells);
-
-    const steps = [];
-    const visitedBases = new Set();
-    let useBlandRule = false;
-
-    function saveStep(title, comment, potentialData = {}, cycle = []) {
-      const planCopy = [];
-      for (let r = 0; r < plan.length; r += 1) {
-        planCopy.push(plan[r].slice());
-      }
-      steps.push({
-        title,
-        comment,
-        ...potentialData,
-        cycle,
-        plan: planCopy,
-        basis: [...basis],
-        cost: calculateTotalCost(plan, costs),
-      });
-    }
-
-    const methodLabel = method === 'northwest'
-      ? 'Метод северо-западного угла.'
-      : 'Метод минимальной стоимости.';
-    saveStep(
-      'Начальный план',
-      methodLabel + ' При необходимости базис дополнен нулевыми клетками до дерева.',
+    const improvingCells = allCells.filter(
+      ([r, c]) => !basis.has(r * colCount + c) && estimates[r][c].sign < 0,
     );
 
-    // метод потенциалов
-    let status = 'limit';
-    for (let step = 0; step <= MAX_STEPS; step += 1) {
-      const potentialData = calculatePotentials(costs, basis);
-      const estimates = potentialData.estimates;
-
-      // ищем свободные клетки с отрицательной оценкой
-      const improvingCells = [];
-      for (let i = 0; i < allCells.length; i += 1) {
-        const cell = allCells[i];
-        const r = cell[0];
-        const c = cell[1];
-        if (!basis.has(cell) && estimates[r][c].sign < 0) {
-          improvingCells.push(cell);
-        }
-      }
-
-      if (improvingCells.length === 0) {
-        saveStep('Оптимальный план', 'Все оценки свободных клеток Δij = cij − ui − vj ≥ 0.', potentialData);
-        status = 'optimal';
-        break;
-      }
-      if (step === MAX_STEPS) {
-        saveStep('Последний план', 'Достигнут предел пересчётов.', potentialData);
-        break;
-      }
-
-      // проверка на повторение базиса
-      const basisKey = getBasisKey(basis, colCount);
-      const switched = !useBlandRule && visitedBases.has(basisKey);
-      if (switched) {
-        useBlandRule = true;
-      }
-      visitedBases.add(basisKey);
-
-      const entering = chooseEnteringCell(improvingCells, estimates, colCount, useBlandRule);
-      const enterRow = entering[0];
-      const enterCol = entering[1];
-
-      // строим цикл пересчета и находим минимальный груз в минусовых клетках
-      const cycle = findCycle(basis, entering, rowCount, colCount);
-      const leaving = chooseLeavingCell(cycle, plan, colCount);
-      const leaveRow = leaving[0];
-      const leaveCol = leaving[1];
-      const shiftAmount = plan[leaveRow][leaveCol];
-
-      const beforeCost = calculateTotalCost(plan, costs);
-      const afterCost = beforeCost.plus(shiftAmount.times(estimates[enterRow][enterCol]));
-      const ruleNote = switched ? 'Базис повторился. Применяем правило Бланда. ' : '';
-      const explanation =
-        ruleNote +
-        `Δ(${enterRow + 1},${enterCol + 1}) < 0; цикл +/−, θ = ${shiftAmount}. ` +
-        `Из базиса вышла A${leaveRow + 1}–B${leaveCol + 1}. Стоимость: ${beforeCost} → ${afterCost}.`;
-
+    if (improvingCells.length === 0) {
       saveStep(
-        `Итерация ${step + 1}: ввод A${enterRow + 1}–B${enterCol + 1}`,
-        explanation,
+        'Оптимальный план',
+        'Все оценки свободных клеток Δij = cij − ui − vj ≥ 0.',
         potentialData,
-        cycle,
       );
-
-      // перераспределяем груз по циклу со знаками плюс и минус
-      for (let i = 0; i < cycle.length; i += 1) {
-        const r = cycle[i][0];
-        const c = cycle[i][1];
-        if (i % 2 === 0) {
-          plan[r][c] = plan[r][c].plus(shiftAmount);
-        } else {
-          plan[r][c] = plan[r][c].minus(shiftAmount);
-        }
-      }
-
-      basis.delete(leaving);
-      basis.add(entering);
+      status = 'optimal';
+      break;
+    }
+    if (step === TRANSPORT_MAX_STEPS) {
+      saveStep('Последний план', 'Достигнут предел пересчётов.', potentialData);
+      break;
     }
 
-    const message = status === 'optimal'
-      ? 'Найден оптимальный план перевозок.'
-      : 'Достигнут предел итераций; оптимальность не установлена.';
+    const entering = chooseEnteringCell(improvingCells, estimates, colCount);
+    const [enterRow, enterCol] = entering;
+    const cycle = findCycle(basis, entering, rowCount, colCount);
+    const leaving = chooseLeavingCell(cycle, plan, colCount);
+    const [leaveRow, leaveCol] = leaving;
+    const shiftAmount = plan[leaveRow][leaveCol];
 
-    return {
-      status,
-      message,
-      plan,
-      cost: calculateTotalCost(plan, costs),
-      costs,
-      supply,
-      demand,
-      steps,
-      dummy,
-    };
+    const nextCost = currentCost.plus(shiftAmount.times(estimates[enterRow][enterCol]));
+
+    saveStep(
+      `Итерация ${step + 1}: ввод A${enterRow + 1}–B${enterCol + 1}`,
+      `Δ(${enterRow + 1},${enterCol + 1}) < 0; цикл +/−, θ = ${shiftAmount}. ` +
+        `Из базиса вышла A${leaveRow + 1}–B${leaveCol + 1}. Стоимость: ${currentCost} → ${nextCost}.`,
+      potentialData,
+      cycle,
+    );
+
+    cycle.forEach(([r, c], i) => {
+      plan[r][c] = i % 2 === 0 ? plan[r][c].plus(shiftAmount) : plan[r][c].minus(shiftAmount);
+    });
+
+    currentCost = nextCost;
+    basis.delete(leaveRow * colCount + leaveCol);
+    basis.add(enterRow * colCount + enterCol);
   }
 
-  function balanceTask(costs, supply, demand) {
-    const totalSupply = sumArray(supply);
-    const totalDemand = sumArray(demand);
-    const diff = totalSupply.minus(totalDemand);
+  const message = status === 'optimal'
+    ? 'Найден оптимальный план перевозок.'
+    : 'Достигнут предел итераций; оптимальность не установлена.';
 
-    if (diff.sign < 0) {
-      const missing = diff.negate();
-      supply.push(missing);
-      const zeroRow = [];
-      for (let j = 0; j < demand.length; j += 1) {
-        zeroRow.push(zero);
-      }
-      costs.push(zeroRow);
-      return `Добавлен фиктивный поставщик A${supply.length} с запасом ${missing} и тарифами 0.`;
+  return { status, message, plan, cost: currentCost, costs, supply, demand, steps, dummy };
+}
+
+function balanceTask(costs, supply, demand) {
+  const diff = sumArray(supply).minus(sumArray(demand));
+
+  if (diff.sign < 0) {
+    const missing = diff.negate();
+    supply.push(missing);
+    costs.push(Array.from({ length: demand.length }, () => labMath.zero));
+    return `Добавлен фиктивный поставщик A${supply.length} с запасом ${missing} и тарифами 0.`;
+  }
+  if (diff.sign > 0) {
+    demand.push(diff);
+    costs.forEach(row => row.push(labMath.zero));
+    return `Добавлен фиктивный потребитель B${demand.length} с потребностью ${diff} и тарифами 0.`;
+  }
+  return '';
+}
+
+function buildInitialPlan(costs, supply, demand, method, allCells) {
+  const stock = supply.slice();
+  const needs = demand.slice();
+  const rowCount = supply.length;
+  const colCount = demand.length;
+
+  const plan = Array.from({ length: rowCount }, () =>
+    Array.from({ length: colCount }, () => labMath.zero),
+  );
+  const basis = new Set();
+
+  const ship = ([r, c]) => {
+    const amount = stock[r].compare(needs[c]) <= 0 ? stock[r] : needs[c];
+    plan[r][c] = amount;
+    basis.add(r * colCount + c);
+    stock[r] = stock[r].minus(amount);
+    needs[c] = needs[c].minus(amount);
+  };
+
+  if (method === 'northwest') {
+    let r = 0;
+    let c = 0;
+    while (r < rowCount && c < colCount) {
+      ship([r, c]);
+      if (!stock[r].sign) r += 1;
+      if (!needs[c].sign) c += 1;
     }
+  } else {
+    const sortedCells = allCells.slice().sort((a, b) => {
+      const byCost = costs[a[0]][a[1]].compare(costs[b[0]][b[1]]);
+      if (byCost !== 0) return byCost;
+      return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
+    });
 
-    if (diff.sign > 0) {
-      demand.push(diff);
-      for (let i = 0; i < costs.length; i += 1) {
-        costs[i].push(zero);
-      }
-      return `Добавлен фиктивный потребитель B${demand.length} с потребностью ${diff} и тарифами 0.`;
+    for (const cell of sortedCells) {
+      if (stock[cell[0]].sign && needs[cell[1]].sign) ship(cell);
     }
-
-    return '';
   }
 
-  function buildInitialPlan(costs, supply, demand, method, allCells) {
-    const stock = supply.slice();
-    const needs = demand.slice();
-    const rowCount = supply.length;
-    const colCount = demand.length;
-
-    const plan = [];
-    for (let r = 0; r < rowCount; r += 1) {
-      const row = [];
-      for (let c = 0; c < colCount; c += 1) {
-        row.push(zero);
-      }
-      plan.push(row);
-    }
-
-    const basis = new Set();
-
-    function ship(cell) {
-      const r = cell[0];
-      const c = cell[1];
-      const amount = stock[r].compare(needs[c]) <= 0 ? stock[r] : needs[c];
-      plan[r][c] = amount;
-      basis.add(cell);
-      stock[r] = stock[r].minus(amount);
-      needs[c] = needs[c].minus(amount);
-    }
-
-    if (method === 'northwest') {
-      // идем от левого верхнего угла вправо и вниз
-      let r = 0;
-      let c = 0;
-      while (r < rowCount && c < colCount) {
-        ship(allCells[r * colCount + c]);
-        if (!stock[r].sign) r += 1;
-        if (!needs[c].sign) c += 1;
-      }
-    } else {
-      // сортируем клетки по возрастанию тарифа
-      const sortedCells = allCells.slice();
-      sortedCells.sort((a, b) => {
-        const byCost = costs[a[0]][a[1]].compare(costs[b[0]][b[1]]);
-        if (byCost !== 0) return byCost;
-        if (a[0] !== b[0]) return a[0] - b[0];
-        return a[1] - b[1];
-      });
-
-      for (let i = 0; i < sortedCells.length; i += 1) {
-        const cell = sortedCells[i];
-        if (stock[cell[0]].sign && needs[cell[1]].sign) {
-          ship(cell);
-        }
-      }
-    }
-
-    for (let r = 0; r < stock.length; r += 1) {
-      if (stock[r].sign) throw new Error('Не удалось распределить весь груз.');
-    }
-    for (let c = 0; c < needs.length; c += 1) {
-      if (needs[c].sign) throw new Error('Не удалось распределить весь груз.');
-    }
-
-    completeBasisToTree(basis, allCells, rowCount, colCount);
-    return { plan, basis };
+  if (stock.some(v => v.sign) || needs.some(v => v.sign)) {
+    throw new Error('Не удалось распределить весь груз.');
   }
 
-  // дополнение вырожденного базиса нулевыми клетками до m плюс n минус 1 без циклов
-  function completeBasisToTree(basis, allCells, rowCount, colCount) {
-    const totalNodes = rowCount + colCount;
-    const parent = [];
-    for (let i = 0; i < totalNodes; i += 1) {
-      parent.push(i);
-    }
+  completeBasisToTree(basis, allCells, rowCount, colCount);
+  return { plan, basis };
+}
 
-    function findRoot(node) {
-      let current = node;
-      while (current !== parent[current]) {
-        current = parent[current];
-      }
-      return current;
-    }
+function completeBasisToTree(basis, allCells, rowCount, colCount) {
+  const totalNodes = rowCount + colCount;
+  const parent = Array.from({ length: totalNodes }, (_, i) => i);
 
-    const candidates = [...basis, ...allCells];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const cell = candidates[i];
-      const supplierRoot = findRoot(cell[0]);
-      const consumerRoot = findRoot(rowCount + cell[1]);
-      if (supplierRoot === consumerRoot) {
-        continue;
-      }
+  const findRoot = node => {
+    while (node !== parent[node]) {
+      parent[node] = parent[parent[node]];
+      node = parent[node];
+    }
+    return node;
+  };
+
+  for (const key of basis) {
+    const r = Math.floor(key / colCount);
+    const c = key % colCount;
+    parent[findRoot(rowCount + c)] = findRoot(r);
+  }
+
+  for (const [r, c] of allCells) {
+    if (basis.size === totalNodes - 1) break;
+    const supplierRoot = findRoot(r);
+    const consumerRoot = findRoot(rowCount + c);
+    if (supplierRoot !== consumerRoot) {
       parent[consumerRoot] = supplierRoot;
-      basis.add(cell);
-    }
-
-    if (basis.size !== totalNodes - 1) {
-      throw new Error('Начальный транспортный базис не является деревом.');
+      basis.add(r * colCount + c);
     }
   }
 
-  // вычисление потенциалов u и v и оценок свободных клеток
-  function calculatePotentials(costs, basis) {
-    const rowCount = costs.length;
-    const colCount = costs[0].length;
+  if (basis.size !== totalNodes - 1) {
+    throw new Error('Начальный транспортный базис не является деревом.');
+  }
+}
 
-    const suppliers = [];
-    for (let r = 0; r < rowCount; r += 1) {
-      suppliers.push(null);
-    }
-    const consumers = [];
-    for (let c = 0; c < colCount; c += 1) {
-      consumers.push(null);
-    }
+function calculatePotentials(costs, basis, colCount) {
+  const rowCount = costs.length;
+  const suppliers = new Array(rowCount).fill(null);
+  const consumers = new Array(colCount).fill(null);
+  suppliers[0] = labMath.zero;
 
-    suppliers[0] = zero;
+  const basisCoords = [...basis].map(key => [Math.floor(key / colCount), key % colCount]);
 
-    for (let pass = 0; pass < rowCount + colCount; pass += 1) {
-      let changed = false;
-      for (const cell of basis) {
-        const r = cell[0];
-        const c = cell[1];
-        if (suppliers[r] !== null && consumers[c] === null) {
-          consumers[c] = costs[r][c].minus(suppliers[r]);
-          changed = true;
-        }
-        if (consumers[c] !== null && suppliers[r] === null) {
-          suppliers[r] = costs[r][c].minus(consumers[c]);
-          changed = true;
-        }
+  for (let pass = 0; pass < rowCount + colCount; pass += 1) {
+    let changed = false;
+    for (const [r, c] of basisCoords) {
+      if (suppliers[r] !== null && consumers[c] === null) {
+        consumers[c] = costs[r][c].minus(suppliers[r]);
+        changed = true;
+      } else if (consumers[c] !== null && suppliers[r] === null) {
+        suppliers[r] = costs[r][c].minus(consumers[c]);
+        changed = true;
       }
-      if (!changed) break;
     }
-
-    for (let r = 0; r < rowCount; r += 1) {
-      if (suppliers[r] === null) throw new Error('Транспортный базис не связан.');
-    }
-    for (let c = 0; c < colCount; c += 1) {
-      if (consumers[c] === null) throw new Error('Транспортный базис не связан.');
-    }
-
-    const estimates = [];
-    for (let r = 0; r < rowCount; r += 1) {
-      const row = [];
-      for (let c = 0; c < colCount; c += 1) {
-        row.push(costs[r][c].minus(suppliers[r]).minus(consumers[c]));
-      }
-      estimates.push(row);
-    }
-
-    return { suppliers, consumers, estimates };
+    if (!changed) break;
   }
 
-  // поиск замкнутого цикла пересчета через обход графа базисных клеток в ширину
-  function findCycle(basis, entering, rowCount, colCount) {
-    const graph = [];
-    for (let i = 0; i < rowCount + colCount; i += 1) {
-      graph.push([]);
-    }
+  if (suppliers.includes(null) || consumers.includes(null)) {
+    throw new Error('Транспортный базис не связан.');
+  }
 
-    for (const cell of basis) {
-      const supplierNode = cell[0];
-      const consumerNode = rowCount + cell[1];
-      graph[supplierNode].push({ node: consumerNode, cell });
-      graph[consumerNode].push({ node: supplierNode, cell });
-    }
+  const estimates = costs.map((row, r) =>
+    row.map((cost, c) => cost.minus(suppliers[r]).minus(consumers[c])),
+  );
 
-    const startNode = rowCount + entering[1];
-    const finishNode = entering[0];
-    const queue = [startNode];
-    const previous = new Map();
-    previous.set(startNode, null);
+  return { suppliers, consumers, estimates };
+}
 
-    for (let i = 0; i < queue.length; i += 1) {
-      const current = queue[i];
-      if (current === finishNode) break;
+function findCycle(basis, entering, rowCount, colCount) {
+  const graph = Array.from({ length: rowCount + colCount }, () => []);
 
-      const neighbors = graph[current];
-      for (let j = 0; j < neighbors.length; j += 1) {
-        const next = neighbors[j];
-        if (previous.has(next.node)) continue;
+  for (const key of basis) {
+    const r = Math.floor(key / colCount);
+    const c = key % colCount;
+    const supplierNode = r;
+    const consumerNode = rowCount + c;
+    const cell = [r, c];
+    graph[supplierNode].push({ node: consumerNode, cell });
+    graph[consumerNode].push({ node: supplierNode, cell });
+  }
+
+  const startNode = rowCount + entering[1];
+  const finishNode = entering[0];
+  const queue = [startNode];
+  const previous = new Map([[startNode, null]]);
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const current = queue[i];
+    if (current === finishNode) break;
+
+    for (const next of graph[current]) {
+      if (!previous.has(next.node)) {
         previous.set(next.node, { from: current, cell: next.cell });
         queue.push(next.node);
       }
     }
-
-    if (!previous.has(finishNode)) {
-      throw new Error('Нет пути для цикла перевозок.');
-    }
-
-    const path = [];
-    let current = finishNode;
-    while (current !== startNode) {
-      const step = previous.get(current);
-      path.push(step.cell);
-      current = step.from;
-    }
-
-    path.reverse();
-    return [entering, ...path];
   }
 
-  function cellOrder(cell, colCount) {
-    return cell[0] * colCount + cell[1];
+  if (!previous.has(finishNode)) {
+    throw new Error('Нет пути для цикла перевозок.');
   }
 
-  function getBasisKey(basis, colCount) {
-    const ids = [];
-    for (const cell of basis) {
-      ids.push(cellOrder(cell, colCount));
+  const path = [];
+  for (let cur = finishNode; cur !== startNode; cur = previous.get(cur).from) {
+    path.push(previous.get(cur).cell);
+  }
+
+  path.reverse();
+  return [entering, ...path];
+}
+
+function cellOrder(cell, colCount) {
+  return cell[0] * colCount + cell[1];
+}
+
+function isBetterCell(candidate, best, getVal, colCount) {
+  const cmp = getVal(candidate).compare(getVal(best));
+  return cmp < 0 || (cmp === 0 && cellOrder(candidate, colCount) < cellOrder(best, colCount));
+}
+
+function chooseEnteringCell(candidates, estimates, colCount) {
+  return candidates.reduce((best, cell) =>
+    (isBetterCell(cell, best, ([r, c]) => estimates[r][c], colCount) ? cell : best),
+  );
+}
+
+function chooseLeavingCell(cycle, plan, colCount) {
+  let best = cycle[1];
+  for (let i = 3; i < cycle.length; i += 2) {
+    if (isBetterCell(cycle[i], best, ([r, c]) => plan[r][c], colCount)) {
+      best = cycle[i];
     }
-    ids.sort((a, b) => a - b);
-    return ids.join(',');
   }
+  return best;
+}
 
-  function chooseEnteringCell(candidates, estimates, colCount, useBlandRule) {
-    let best = candidates[0];
-    for (let i = 1; i < candidates.length; i += 1) {
-      const cell = candidates[i];
-      if (useBlandRule) {
-        if (cellOrder(cell, colCount) < cellOrder(best, colCount)) {
-          best = cell;
-        }
-      } else {
-        const cmp = estimates[cell[0]][cell[1]].compare(estimates[best[0]][best[1]]);
-        if (cmp < 0 || (cmp === 0 && cellOrder(cell, colCount) < cellOrder(best, colCount))) {
-          best = cell;
-        }
-      }
-    }
-    return best;
-  }
+function calculateTotalCost(plan, costs) {
+  return plan.reduce(
+    (total, row, r) => row.reduce((acc, val, c) => acc.plus(val.times(costs[r][c])), total),
+    labMath.zero,
+  );
+}
 
-  function chooseLeavingCell(cycle, plan, colCount) {
-    let best = cycle[1];
-    for (let i = 3; i < cycle.length; i += 2) {
-      const cell = cycle[i];
-      const cmp = plan[cell[0]][cell[1]].compare(plan[best[0]][best[1]]);
-      if (cmp < 0 || (cmp === 0 && cellOrder(cell, colCount) < cellOrder(best, colCount))) {
-        best = cell;
-      }
-    }
-    return best;
-  }
+function sumArray(values) {
+  return values.reduce((acc, val) => acc.plus(val), labMath.zero);
+}
 
-  function calculateTotalCost(plan, costs) {
-    let total = zero;
-    for (let r = 0; r < plan.length; r += 1) {
-      for (let c = 0; c < plan[r].length; c += 1) {
-        total = total.plus(plan[r][c].times(costs[r][c]));
-      }
-    }
-    return total;
-  }
-
-  function sumArray(values) {
-    let total = zero;
-    for (let i = 0; i < values.length; i += 1) {
-      total = total.plus(values[i]);
-    }
-    return total;
-  }
-
-  return { run };
-})();
+globalThis.labTransport = { run: runTransportMethod };

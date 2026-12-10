@@ -12,7 +12,10 @@ globalThis.labForms = (() => {
       return { ...data, costs: matrix('costs'), supply: vector('supply', rows), demand: vector('demand', cols) };
     }
     const resized = { ...data, A: matrix('A'), b: vector('b', rows), c: vector('c', cols), signs: vector('signs', rows, '<=') };
-    if ('plan' in data) resized.plan = vector('plan', cols);
+    if ('plan' in data) {
+      resized.plan = vector('plan', cols);
+      resized.free = reset ? [] : (data.free || []).filter(j => j < cols);
+    }
     return resized;
   }
 
@@ -88,6 +91,22 @@ globalThis.labForms = (() => {
     if ('plan' in data) {
       const point = columns.map((name, index) => field(data, 'plan', index, null, 'Заданный план, ' + name));
       tables.push(element('h3', 'Заданный план'), table('Заданный план', columns, [[null, ...point]]));
+      if (!Array.isArray(data.free)) data.free = [];
+      const freeBoxes = columns.map((name, index) => {
+        const box = element('input', undefined, { type: 'checkbox', 'aria-label': `Без ограничения на знак, ${name}` });
+        box.checked = data.free.includes(index);
+        box.addEventListener('change', () => {
+          const next = new Set(data.free);
+          if (box.checked) next.add(index);
+          else next.delete(index);
+          data.free = [...next].sort((a, b) => a - b);
+        });
+        return box;
+      });
+      tables.push(
+        element('h3', 'Переменные без ограничения на знак'),
+        table('Переменные без ограничения на знак', columns, [[null, ...freeBoxes]]),
+      );
     }
     return {
       option: field(data, 'sense', null, null, 'Направление', [['max', 'Максимум'], ['min', 'Минимум']]),

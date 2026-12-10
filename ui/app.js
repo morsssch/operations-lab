@@ -10,7 +10,7 @@
     ['pair', 'Прямая и двойственная', 'arrow-left-right', labPrimalDual.run],
     ['dual', 'Двойственный симплекс', 'arrow-down-up', labDualSimplex.run],
     ['transport', 'Транспортная задача', 'truck', labTransport.run],
-    ['stability', 'Проверка устойчивости', 'sliders-horizontal', labStability.run],
+    // ['stability', 'Проверка устойчивости', 'sliders-horizontal', labStability.run],
   ];
 
   const runMethod = new Map(methods.map(([key, , , run]) => [key, run]));
