@@ -1,5 +1,3 @@
-// Анализ устойчивости оптимального базиса
-
 function narrowStabilityRange(current, coeff, interval) {
   let [lower, upper] = interval;
   if (coeff.sign === 0) return [lower, upper];

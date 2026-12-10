@@ -1,5 +1,3 @@
-// Метод искусственного базиса (Фаза I → вывод W → Фаза II)
-
 function executeArtificialPhases(problem) {
   const grid = lpTableau.createGrid(problem, true);
   const originalPrices = grid.prices.slice();
@@ -9,7 +7,6 @@ function executeArtificialPhases(problem) {
     return { table: grid, status };
   }
 
-  // Фаза I: максимизируем -∑W
   grid.prices = grid.prices.map((_, col) => (
     grid.artificial.has(col) ? labMath.one.negate() : labMath.zero
   ));
@@ -29,7 +26,6 @@ function executeArtificialPhases(problem) {
     return { table: grid, status: 'infeasible' };
   }
 
-  // Убираем нулевые искусственные переменные из базиса (или удаляем зависимую строку)
   let row = 0;
   while (row < grid.basic.length) {
     const basicCol = grid.basic[row];
@@ -65,7 +61,6 @@ function executeArtificialPhases(problem) {
     row += 1;
   }
 
-  // Фаза II: удаляем столбцы W, возвращаем исходные цены и дорешиваем симплексом
   grid.switchToPhaseTwo(originalPrices);
   const phaseTwoStatus = labSimplex.iterate(
     grid,

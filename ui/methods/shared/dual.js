@@ -1,5 +1,3 @@
-// Общие функции двойственности и метод Гаусса–Жордана
-
 function lpCreateDualModel(problem) {
   const isMax = problem.sense === 'max';
   const varCount = problem.objective.length;

@@ -1,5 +1,3 @@
-// Прямой симплекс-метод
-
 const SIMPLEX_LIMIT = 300;
 
 function iteratePrimalSimplex(
@@ -21,7 +19,6 @@ function iteratePrimalSimplex(
     }
     if (step === SIMPLEX_LIMIT) break;
 
-    // Ведущий столбец: минимальная отрицательная оценка Δj (при равенстве — меньший индекс)
     let pivotCol = negativeCols[0];
     for (let i = 1; i < negativeCols.length; i += 1) {
       const col = negativeCols[i];
@@ -29,7 +26,6 @@ function iteratePrimalSimplex(
       if (cmp < 0 || (cmp === 0 && col < pivotCol)) pivotCol = col;
     }
 
-    // Ведущая строка: минимальное симплексное отношение δi / aij среди aij > 0
     const pivotColName = grid.variableNames[pivotCol];
     const ratios = [];
     let pivotRow = -1;

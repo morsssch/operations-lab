@@ -1,5 +1,3 @@
-// Транспортная задача (метод потенциалов)
-
 const TRANSPORT_MAX_STEPS = 400;
 
 function runTransportMethod(data) {
@@ -35,7 +33,6 @@ function solveTransport(costs, supply, demand, method) {
     }
   }
 
-  // basis хранит числовые ключи (r * colCount + c) для надёжного поиска в Set
   const { plan, basis } = buildInitialPlan(costs, supply, demand, method, allCells);
   let currentCost = calculateTotalCost(plan, costs);
 

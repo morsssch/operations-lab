@@ -1,5 +1,3 @@
-// Одновременное решение прямой и двойственной задач двумя способами
-
 function solveLinearAuto(problem) {
   const grid = lpTableau.createGrid(problem, false);
   if (grid && lpTableau.allNonNegative(grid.right)) {
@@ -76,7 +74,6 @@ function computeDualTwoWays(problem, primalResult) {
   const estimates = rawEstimates.map(val => (isMax ? val : val.negate()));
   const prices = table.prices.map(val => (isMax ? val : val.negate()));
 
-  // Способ 2: y* = c_B · B⁻¹
   const basicPrices = table.basic.map(col => prices[col]);
   const basisNames = table.basic.map(col => table.variableNames[col]);
   let basis = null;
@@ -89,7 +86,6 @@ function computeDualTwoWays(problem, primalResult) {
   const transformMatrix = inverted ?? table.rowTransform;
   const viaMatrix = multiplyRowVectorByMatrix(basicPrices, transformMatrix, rowCount);
 
-  // Способ 1: система уравнений по итоговым оценкам Δj
   const order = [];
   for (let col = originalVarCount; col < columns.length; col += 1) order.push(col);
   for (let col = 0; col < originalVarCount; col += 1) order.push(col);

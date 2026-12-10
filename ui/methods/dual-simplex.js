@@ -1,5 +1,3 @@
-// Двойственный симплекс-метод (с заменой ограниченных переменных при Δj < 0)
-
 const DUAL_LIMIT = 300;
 
 function iterateDualSimplex(grid, title = 'Начальная таблица') {
@@ -19,7 +17,6 @@ function iterateDualSimplex(grid, title = 'Начальная таблица') {
     }
     if (step === DUAL_LIMIT) break;
 
-    // Ведущая строка: минимальная отрицательная правая часть δi
     let pivotRow = negativeRows[0];
     for (let i = 1; i < negativeRows.length; i += 1) {
       const r = negativeRows[i];
@@ -27,7 +24,6 @@ function iterateDualSimplex(grid, title = 'Начальная таблица') {
       if (cmp < 0 || (cmp === 0 && grid.basic[r] < grid.basic[pivotRow])) pivotRow = r;
     }
 
-    // Ведущий столбец: максимальное (ближайшее к 0) отношение Δj / aij среди aij < 0
     const pivotRowName = grid.variableNames[grid.basic[pivotRow]];
     const estimates = grid.calculateEstimates();
     const ratios = new Map();
@@ -74,7 +70,6 @@ function iterateDualSimplex(grid, title = 'Начальная таблица') {
   return 'limit';
 }
 
-// Приводим ограничения к виду a*x <= b (равенства дают оба направления)
 function collectLeqConstraints(problem) {
   const rows = [];
   for (let r = 0; r < problem.constraints.length; r += 1) {
@@ -93,7 +88,6 @@ function collectLeqConstraints(problem) {
   return rows;
 }
 
-// Поиск верхней границы x_col по одному ограничению, паре или сумме нескольких неравенств
 function findUpperBoundForVariable(problem, col) {
   const rows = collectLeqConstraints(problem);
   const varCount = problem.objective.length;
@@ -111,12 +105,10 @@ function findUpperBoundForVariable(problem, col) {
     }
   }
 
-  // 1) Одиночные неравенства
   for (const row of rows) {
     testCombination(row.coeffs, row.rhs);
   }
 
-  // 2) Суммы пар неравенств
   for (let i = 0; i < rows.length; i += 1) {
     for (let k = i + 1; k < rows.length; k += 1) {
       const sumCoeffs = rows[i].coeffs.map((v, j) => v.plus(rows[k].coeffs[j]));
@@ -124,7 +116,6 @@ function findUpperBoundForVariable(problem, col) {
     }
   }
 
-  // 3) Если ещё не нашли — пробуем суммы из 3..6 неравенств
   if (bestBound === null && rows.length >= 3) {
     const maxSize = Math.min(rows.length, rows.length <= 12 ? 6 : 4);
     function searchSums(startIdx, depth, targetDepth, accCoeffs, accRhs) {

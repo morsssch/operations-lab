@@ -1,5 +1,3 @@
-// Проверка заданного плана на оптимальность по теореме о дополняющей нежёсткости
-
 const OPTIMALITY_STATUS_TEXT = {
   optimal: 'Заданный план оптимален.',
   basis_infeasible: 'Заданный план недопустим.',
@@ -38,7 +36,6 @@ function checkPlanOptimality(problem, plan) {
   const primal = evaluatePrimalPlan(problem, plan);
   const freeSet = new Set(problem.free || []);
 
-  // Проверяем знаки xj только для переменных с ограничением xj >= 0
   const negative = plan
     .map((v, i) => (!freeSet.has(i) && v.sign < 0 ? i : -1))
     .filter(i => i !== -1);
@@ -51,7 +48,6 @@ function checkPlanOptimality(problem, plan) {
     };
   }
 
-  // J — номера положительных компонент плана; для свободных xj двойственные ограничения всегда равенства
   const positive = plan.map((v, i) => (v.sign > 0 ? i : -1)).filter(i => i !== -1);
   const equalityCols = [...new Set([...positive, ...freeSet])].sort((a, b) => a - b);
   const strict = primal
@@ -71,7 +67,6 @@ function checkPlanOptimality(problem, plan) {
     };
   }
 
-  // Как в конспекте: если у СЛАУ бесконечно много решений (есть свободные y), строгую проверку не проводим
   const hasFreeVariables = system.pivots.length < model.names.length;
   if (hasFreeVariables) {
     return {
