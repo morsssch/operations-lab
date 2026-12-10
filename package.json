@@ -1,0 +1,12 @@
+{
+  "name": "operations-lab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Лабораторная работа по исследованию операций",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "start": "node scripts/dev.mjs",
+    "test": "node --test tests/methods.test.cjs",
+    "package:mac": "sh native/package.sh \"Исследование операций.app\""
+  }
+}

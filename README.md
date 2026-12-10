@@ -22,10 +22,16 @@
 - **Windows 10/11 (x64):** `OperationsLab-Windows-x64.exe`
 - **macOS 12+ (Apple Silicon / Intel):** распаковать `OperationsLab-macOS.zip` и открыть `Исследование операций.app`
 
+Запуск в режиме разработки (локальный сервер с автоперезагрузкой страницы, без `npm install`):
+
+```sh
+npm run dev
+```
+
 Запуск тестов из исходников:
 
 ```sh
-node --test tests/methods.test.cjs
+npm test
 ```
 
 Сборка под macOS (нужны Xcode Command Line Tools):
