@@ -184,3 +184,21 @@ test('точность дробей, максимальный размер и о
   const matrix = Array.from({ length: 40 }, (_, i) => Array.from({ length: 30 }, (_, j) => Number(i === j)));
   assert.equal(solve('simplex', Array(30).fill(1), matrix, Array(40).fill(1), Array(40).fill('<=')).value, '30');
 });
+
+test('переменные без ограничения на знак заменяются разностью во всех симплекс-методах', () => {
+  const base = {
+    c: [-1, 2],
+    A: [[-1, 1], [-1, 0], [0, 1]],
+    b: [4, 3, 2],
+    signs: ['<=', '<=', '<='],
+    sense: 'max',
+    free: [0],
+  };
+  for (const method of ['simplex', 'artificial', 'dual']) {
+    const res = calculate({ method, ...base });
+    assert.equal(res.status, 'optimal');
+    assert.equal(res.value, '6');
+    assert.deepEqual(res.x, ['-2', '2']);
+    assert.match(res.export, /x1 = x1⁺ − x1⁻/);
+  }
+});

@@ -71,8 +71,10 @@ function executeArtificialPhases(problem) {
 
 function runArtificialBasisMethod(data) {
   const problem = labProblem.parseProblem(data);
-  const mib = executeArtificialPhases(problem);
-  const result = lpTableau.packResult(problem, mib.table, mib.status, ['МИБ (фаза I → фаза II)']);
+  const result = lpTableau.solveWithFree(problem, target => {
+    const mib = executeArtificialPhases(target);
+    return lpTableau.packResult(target, mib.table, mib.status, ['МИБ (фаза I → фаза II)']);
+  });
   return labReports.linearResponse(problem, result);
 }
 

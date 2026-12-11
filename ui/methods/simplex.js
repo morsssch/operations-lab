@@ -69,26 +69,29 @@ function iteratePrimalSimplex(
   return 'limit';
 }
 
-function runSimplexMethod(data) {
-  const problem = labProblem.parseProblem(data);
+function solveSimplexRoute(problem) {
   const grid = lpTableau.createGrid(problem, false);
-  let result;
 
   if (grid && lpTableau.allNonNegative(grid.right)) {
     const status = iteratePrimalSimplex(grid);
-    result = lpTableau.packResult(problem, grid, status, ['Прямой симплекс']);
-  } else if (grid && lpTableau.allNonNegative(grid.calculateEstimates())) {
+    return lpTableau.packResult(problem, grid, status, ['Прямой симплекс']);
+  }
+  if (grid && lpTableau.allNonNegative(grid.calculateEstimates())) {
     const status = labDualSimplex.iterate(grid);
-    result = lpTableau.packResult(problem, grid, status, [
+    return lpTableau.packResult(problem, grid, status, [
       'Начальный план недопустим → двойственный симплекс',
     ]);
-  } else {
-    const mib = labArtificialBasis.solve(problem);
-    result = lpTableau.packResult(problem, mib.table, mib.status, [
-      'Нет подходящего допустимого базиса → МИБ',
-      'МИБ (фаза I → фаза II)',
-    ]);
   }
+  const mib = labArtificialBasis.solve(problem);
+  return lpTableau.packResult(problem, mib.table, mib.status, [
+    'Нет подходящего допустимого базиса → МИБ',
+    'МИБ (фаза I → фаза II)',
+  ]);
+}
+
+function runSimplexMethod(data) {
+  const problem = labProblem.parseProblem(data);
+  const result = lpTableau.solveWithFree(problem, solveSimplexRoute);
 
   let afterTables = [];
   if (result.status === 'optimal') {

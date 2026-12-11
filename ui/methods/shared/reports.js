@@ -122,12 +122,18 @@ globalThis.labReports = (() => {
   }
 
   function statement(problem) {
+    const freeSet = new Set(problem.free || []);
+    const nonneg = problem.objective.map((_, j) => `x${j + 1}`).filter((_, j) => !freeSet.has(j));
+    const freeNames = problem.objective.map((_, j) => `x${j + 1}`).filter((_, j) => freeSet.has(j));
+    const signLines = [];
+    if (nonneg.length) signLines.push(formula(`${nonneg.join(', ')} ≥ 0`));
+    if (freeNames.length) signLines.push(prose(`${freeNames.join(', ')} — без ограничения на знак.`));
     return [
       formula(`f(x) = ${linear(problem.objective)} → ${problem.sense}`),
       prose('Ограничения:'),
       ...problem.constraints.map((row, index) => formula(
         `${linear(row)} ${problem.relations[index]} ${problem.bounds[index]}`)),
-      formula('x1, x2, … ≥ 0'),
+      ...signLines,
     ];
   }
 
@@ -152,6 +158,13 @@ globalThis.labReports = (() => {
 
   function linearResponse(problem, result, { opening = [], afterTables = [], beforePlan = [], closing = [] } = {}) {
     const blocks = [heading('Решение задачи линейного программирования'), ...statement(problem)];
+    if (result.freeSubstitutions) {
+      blocks.push(
+        heading('Замена свободных переменных'),
+        prose('Переменные без ограничения на знак заменяются разностью двух неотрицательных.'),
+        ...result.freeSubstitutions.map(line => formula(line)),
+      );
+    }
     blocks.push(...opening);
     blocks.push(heading('Каноническая форма'));
     if (problem.sense === 'min') blocks.push(prose('f(x) → min заменяется на −f(x) → max (умножаем на −1).'));
@@ -175,6 +188,9 @@ globalThis.labReports = (() => {
     const summary = [];
     if (result.status === 'optimal') {
       if (problem.sense === 'min') blocks.push(formula(`f_max = ${result.value.negate()}`, '', ' (для −f)'));
+      if (result.freeSubstitutions && !beforePlan.length) {
+        blocks.push(prose('Возвращаемся к исходным переменным по формулам замены.'));
+      }
       blocks.push(...beforePlan);
       summary.push(formula(`f_${problem.sense} = ${result.value}`), formula('x* = ' + vector(result.point)));
       blocks.push(...summary);

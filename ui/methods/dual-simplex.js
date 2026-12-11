@@ -267,7 +267,7 @@ function solveDualRoute(problem) {
 
 function runDualSimplexMethod(data) {
   const problem = labProblem.parseProblem(data);
-  const result = solveDualRoute(problem);
+  const result = lpTableau.solveWithFree(problem, solveDualRoute);
   const opening = [];
   const beforePlan = [];
 

@@ -248,6 +248,56 @@ function lpPackResult(problem, table, status, route, restoreFn = null) {
   return { table, status, route, point, value };
 }
 
+function lpExpandFree(problem) {
+  const freeSet = new Set(problem.free || []);
+  const pieces = [];
+  const variableNames = [];
+  const lines = [];
+
+  for (let j = 0; j < problem.objective.length; j += 1) {
+    if (freeSet.has(j)) {
+      pieces.push([j, 1], [j, -1]);
+      variableNames.push(`x${j + 1}⁺`, `x${j + 1}⁻`);
+      lines.push(`x${j + 1} = x${j + 1}⁺ − x${j + 1}⁻, x${j + 1}⁺, x${j + 1}⁻ ≥ 0`);
+    } else {
+      pieces.push([j, 1]);
+      variableNames.push(`x${j + 1}`);
+    }
+  }
+
+  const expanded = {
+    ...problem,
+    objective: pieces.map(([j, s]) => (s > 0 ? problem.objective[j] : problem.objective[j].negate())),
+    constraints: problem.constraints.map(row => pieces.map(([j, s]) => (s > 0 ? row[j] : row[j].negate()))),
+    free: [],
+    variableNames,
+  };
+
+  function restore(point) {
+    const out = Array.from({ length: problem.objective.length }, () => labMath.zero);
+    pieces.forEach(([j, s], idx) => {
+      const val = point[idx] || labMath.zero;
+      out[j] = s > 0 ? out[j].plus(val) : out[j].minus(val);
+    });
+    return out;
+  }
+
+  return { expanded, restore, lines };
+}
+
+function lpSolveWithFree(problem, solveFn) {
+  if (!problem.free || problem.free.length === 0) return solveFn(problem);
+  const { expanded, restore, lines } = lpExpandFree(problem);
+  const result = solveFn(expanded);
+  const route = ['Замена свободных переменных', ...result.route];
+  if (result.status !== 'optimal') {
+    return { ...result, route, freeSubstitutions: lines };
+  }
+  const point = restore(result.point);
+  const value = lpDot(problem.objective, point);
+  return { ...result, route, point, value, freeSubstitutions: lines };
+}
+
 globalThis.lpTableau = {
   SimplexGrid,
   dot: lpDot,
@@ -255,4 +305,5 @@ globalThis.lpTableau = {
   checkRelation: lpCheckRelation,
   createGrid: lpCreateGrid,
   packResult: lpPackResult,
+  solveWithFree: lpSolveWithFree,
 };
